@@ -1,18 +1,3 @@
-# -*- coding: utf-8 -*-
-"""
-Chess AI Analyzer (v2)
-
-Liest ein Schachbrett vom Bildschirm, verfolgt die Partie (legale Züge) und lässt Stockfish den besten Zug berechnen.
-
-Wichtigste Änderungen gegenüber v1:
-  * Neue Felderkennung (hintergrund-unabhängig: Kanten-/Struktur-Merkmale + Farbmerkmale, mit Selbsttest)
-  * Partieverfolgung mit python-chess: erkannte Änderungen werden nur als LEGALER Zug akzeptiert
-    (kein Wegfallen/Hinzukommen von Figuren mehr durch Pfeile, Zughinweise, Hervorhebungen, Koordinaten ...)
-  * Korrekte FENs (Rochaderechte, en passant, Zugrecht) -> Stockfish kann rochieren
-  * Brettauswahl rastet automatisch auf das 8x8-Raster ein; DPI-/Mehrmonitor-fest
-  * Elo-Begrenzung wirkt jetzt wirklich (bestmove statt stärkster PV-Zeile)
-  * Thread-sichere Oberfläche, Muster in templates.npz statt riesiger config.json
-"""
 import os
 import sys
 import json
