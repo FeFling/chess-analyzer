@@ -5,7 +5,7 @@ Desktop-Tool (Python + Tkinter + OpenCV) zur Live-Erkennung von 2D-Schachbretter
 ## Features
 
 - **Screen-Capture & ROI-Auswahl:** Erfasst einen frei wählbaren 8×8-Brettbereich via `mss`.
-- **Muster- & Kantenvergleich:** Kalibriert Figurenvorlagen aus einem Referenzbild (`reference_board.webp`) oder dem aktuellen Brett.
+- **Muster- & Kantenvergleich:** Kalibriert Figurenvorlagen aus dem aktuellen Brett.
 - **Elo-Steuerung & Live-Scan:** Unterstützt Spielstärken-Presets sowie Einzel- und Intervall-Scans.
 - **Zug-Vorschau:** Zeigt Bewertung, Hauptvariante (PV), FEN und den empfohlenen Zug auf einem Brett-Canvas an.
 
