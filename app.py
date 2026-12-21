@@ -15,13 +15,13 @@ import mss
 import chess
 import chess.engine
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import ttk, messagebox, filedialog
-from PIL import Image, ImageTk
+from PIL import Image, ImageTk, ImageDraw
 
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
+APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
 CONFIG = os.path.join(APP_DIR, "config.json")
 TEMPLATES = os.path.join(APP_DIR, "templates.npz")
-REFERENCE = os.path.join(APP_DIR, "reference_board.webp")
 DEBUG_DIR = os.path.join(APP_DIR, "debug")
 
 # ====================================================================== Bilderkennung
@@ -753,19 +753,251 @@ def elo_params(txt):
     return (True, min(3190, elo), 16, 0.50)
 
 
-def _read_image(path):
-    """Bild lesen (auch mit Umlauten im Pfad, auch .webp)."""
-    try:
-        data = np.fromfile(path, dtype=np.uint8)
-        img = cv2.imdecode(data, cv2.IMREAD_COLOR)
-        if img is not None:
-            return img
-    except Exception:
-        pass
-    try:
-        return cv2.cvtColor(np.array(Image.open(path).convert("RGB")), cv2.COLOR_RGB2BGR)
-    except Exception:
-        return None
+# ====================================================================== Design / Widgets
+BG, PANEL, PANEL2, BORDER = "#0d1117", "#161b22", "#1f2630", "#2b3440"
+FG, MUTED = "#e6edf3", "#8b949e"
+ACCENT, ACCENT_H = "#2fb457", "#3ccb68"
+DANGER, WARN, BLUE = "#f85149", "#d29922", "#58a6ff"
+FONT, MONO = "Segoe UI", "Consolas"
+
+
+def make_app_icon(size=256):
+    """Programm-Icon (weißer Bauer auf grünem Grund), ohne externe Dateien."""
+    s = size * 4
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([0, 0, s - 1, s - 1], radius=int(s * 0.22), fill=(31, 140, 66, 255))
+    d.rounded_rectangle([0, 0, s - 1, int(s * 0.5)], radius=int(s * 0.22), fill=(47, 180, 87, 255))
+    d.rectangle([0, int(s * 0.3), s - 1, int(s * 0.5)], fill=(47, 180, 87, 255))
+    d.rounded_rectangle([0, int(s * 0.3), s - 1, s - 1], radius=int(s * 0.22), fill=(31, 140, 66, 255))
+    d.rectangle([0, int(s * 0.3), s - 1, int(s * 0.5)], fill=(39, 160, 76, 255))
+    cx, w = s / 2, (255, 255, 255, 255)
+    d.ellipse([cx - s * 0.12, s * 0.17, cx + s * 0.12, s * 0.41], fill=w)
+    d.polygon([(cx - s * 0.07, s * 0.38), (cx + s * 0.07, s * 0.38), (cx + s * 0.17, s * 0.66), (cx - s * 0.17, s * 0.66)], fill=w)
+    d.rounded_rectangle([cx - s * 0.12, s * 0.37, cx + s * 0.12, s * 0.43], radius=int(s * 0.03), fill=w)
+    d.rounded_rectangle([cx - s * 0.27, s * 0.66, cx + s * 0.27, s * 0.76], radius=int(s * 0.04), fill=w)
+    return img.resize((size, size), Image.LANCZOS)
+
+
+def _rr(c, x1, y1, x2, y2, r, **kw):
+    pts = [x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r, x2, y2 - r, x2, y2,
+           x2 - r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y1 + r, x1, y1]
+    return c.create_polygon(pts, smooth=True, **kw)
+
+
+class StatusVar:
+    """StringVar-ähnlich, aber mit Rückruf für die Statusleiste."""
+    def __init__(self, text=""):
+        self._t, self._cb = text, None
+
+    def set(self, t):
+        self._t = t
+        if self._cb:
+            self._cb(t)
+
+    def get(self):
+        return self._t
+
+
+class FlatButton(tk.Canvas):
+    KINDS = {
+        "default": (PANEL2, "#2a3441", FG, BORDER),
+        "primary": (ACCENT, ACCENT_H, "#ffffff", ACCENT),
+        "danger": (DANGER, "#ff6b64", "#ffffff", DANGER),
+        "ghost": (PANEL, PANEL2, MUTED, BORDER),
+    }
+
+    def __init__(self, master, text, command, kind="default", height=34, padx=16, minwidth=0, size=10):
+        self._font = tkfont.Font(family=FONT, size=size, weight="bold")
+        self.text, self.command, self.kind, self._padx, self._minw = text, command, kind, padx, minwidth
+        self._bh, self._bw = height, max(minwidth, self._font.measure(text) + 2 * padx)
+        super().__init__(master, width=self._bw, height=height, bg=master.cget("bg"),
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._bhover = False
+        self.bind("<Enter>", lambda e: self._set_hover(True))
+        self.bind("<Leave>", lambda e: self._set_hover(False))
+        self.bind("<ButtonRelease-1>", self._click)
+        self._draw()
+
+    def _set_hover(self, v):
+        self._bhover = v
+        self._draw()
+
+    def _click(self, e):
+        if 0 <= e.x <= self._bw and 0 <= e.y <= self._bh and self.command:
+            self.command()
+
+    def _draw(self):
+        bg, hov, fg, bd = self.KINDS[self.kind]
+        self.delete("all")
+        _rr(self, 1, 1, self._bw - 1, self._bh - 1, 9, fill=hov if self._bhover else bg, outline=bd)
+        self.create_text(self._bw / 2, self._bh / 2, text=self.text, fill=fg, font=self._font)
+
+    def set(self, text=None, kind=None):
+        if text is not None:
+            self.text = text
+            self._bw = max(self._minw, self._font.measure(text) + 2 * self._padx)
+            self.configure(width=self._bw)
+        if kind is not None:
+            self.kind = kind
+        self._draw()
+
+
+class ToggleRow(tk.Frame):
+    def __init__(self, master, text, var, command=None):
+        super().__init__(master, bg=master.cget("bg"), cursor="hand2")
+        self.var, self.command = var, command
+        self.sw = tk.Canvas(self, width=40, height=22, bg=self.cget("bg"), highlightthickness=0, bd=0)
+        self.sw.pack(side="left")
+        self.lbl = tk.Label(self, text=text, bg=self.cget("bg"), fg=FG, font=(FONT, 10), anchor="w", justify="left")
+        self.lbl.pack(side="left", padx=10)
+        for w in (self, self.sw, self.lbl):
+            w.bind("<Button-1>", self._click)
+        var.trace_add("write", lambda *a: self._draw())
+        self._draw()
+
+    def _click(self, e=None):
+        self.var.set(not self.var.get())
+        if self.command:
+            self.command()
+
+    def _draw(self):
+        on = bool(self.var.get())
+        self.sw.delete("all")
+        _rr(self.sw, 1, 1, 39, 21, 10, fill=ACCENT if on else "#3b4552", outline="")
+        x = 29 if on else 11
+        self.sw.create_oval(x - 8, 3, x + 8, 19, fill="#ffffff", outline="")
+
+
+class BoardOverlay:
+    """Transparenter, klick-durchlässiger Pfeil-Overlay direkt über dem Brett (Windows)."""
+    KEY = "#010203"
+
+    def __init__(self, root):
+        self.root, self.win, self.cv = root, None, None
+        self.excluded = False       # Fenster ist von Bildschirmaufnahmen ausgenommen
+        self.visible = False
+        self._suspended = False
+        self._key = None
+
+    @staticmethod
+    def supported():
+        return sys.platform == "win32" or bool(os.environ.get("CHESS_OVERLAY_FORCE"))
+
+    def _create(self):
+        win = tk.Toplevel(self.root)
+        win.withdraw()
+        win.overrideredirect(True)
+        win.configure(bg=self.KEY)
+        for attr, val in (("-topmost", True), ("-transparentcolor", self.KEY)):
+            try:
+                win.attributes(attr, val)
+            except tk.TclError:
+                pass
+        self.cv = tk.Canvas(win, bg=self.KEY, highlightthickness=0, bd=0)
+        self.cv.pack(fill="both", expand=True)
+        self.win = win
+
+    def _native(self):
+        if sys.platform != "win32":
+            return
+        try:
+            from ctypes import wintypes
+            u = ctypes.windll.user32
+            u.GetAncestor.argtypes, u.GetAncestor.restype = [wintypes.HWND, ctypes.c_uint], wintypes.HWND
+            u.GetWindowLongW.argtypes, u.GetWindowLongW.restype = [wintypes.HWND, ctypes.c_int], ctypes.c_long
+            u.SetWindowLongW.argtypes, u.SetWindowLongW.restype = [wintypes.HWND, ctypes.c_int, ctypes.c_long], ctypes.c_long
+            u.SetWindowDisplayAffinity.argtypes, u.SetWindowDisplayAffinity.restype = [wintypes.HWND, wintypes.DWORD], wintypes.BOOL
+            u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
+            hwnd = u.GetAncestor(self.win.winfo_id(), 2) or self.win.winfo_id()
+            ex = u.GetWindowLongW(hwnd, -20)
+            # LAYERED | TRANSPARENT (klick-durchlässig) | TOOLWINDOW (nicht in Taskleiste) | NOACTIVATE
+            u.SetWindowLongW(hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000)
+            u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
+            # aus Screenshots/Bildschirmaufnahmen ausnehmen (Windows 10 ab 2004) -> Erkennung sieht den Pfeil nicht
+            self.excluded = bool(u.SetWindowDisplayAffinity(hwnd, 0x11))
+        except Exception:
+            traceback.print_exc()
+
+    def show(self, rect, flipped, move, reply=None):
+        key = (rect, flipped, move.uci(), reply.uci() if reply else None)
+        if self.win is None:
+            self._create()
+            first = True
+        else:
+            first = False
+        if self.visible and key == self._key and not first:
+            return
+        x, y, w, h = rect
+        self.win.geometry(f"{w}x{h}+{x}+{y}")
+        if first or not self.visible:
+            self.win.deiconify()
+            self.win.update_idletasks()
+            if first:
+                self._native()
+        self.visible, self._suspended = True, False
+        self._draw(w, flipped, move, reply)
+        self._key = key
+        try:
+            self.win.attributes("-topmost", True)
+            self.win.lift()
+        except tk.TclError:
+            pass
+
+    def _draw(self, size, flipped, move, reply):
+        cv, sq = self.cv, size / 8.0
+        cv.delete("all")
+
+        def cell(s):
+            r, c = sq_to_img(s, flipped)
+            return c, r
+
+        def center(s):
+            c, r = cell(s)
+            return (c + 0.5) * sq, (r + 0.5) * sq
+
+        def arrow(a, b, color, width, outline, dash=None):
+            x1, y1 = center(a)
+            x2, y2 = center(b)
+            L = math.hypot(x2 - x1, y2 - y1) or 1.0
+            ux, uy = (x2 - x1) / L, (y2 - y1) / L
+            sx, sy = x1 + ux * sq * 0.30, y1 + uy * sq * 0.30
+            ex, ey = x2 - ux * sq * 0.10, y2 - uy * sq * 0.10
+            for col, wd, grow in ((outline, width + sq * 0.07, sq * 0.04), (color, width, 0)):
+                cv.create_line(sx, sy, ex, ey, fill=col, width=wd, arrow=tk.LAST, capstyle=tk.ROUND,
+                               arrowshape=(sq * 0.34 + grow, sq * 0.40 + grow, sq * 0.19 + grow),
+                               dash=dash if col == color else None)
+
+        for s, wd in ((move.from_square, 3), (move.to_square, 5)):
+            c, r = cell(s)
+            cv.create_rectangle(c * sq + 3, r * sq + 3, (c + 1) * sq - 3, (r + 1) * sq - 3, outline="#06210f", width=wd + 3)
+            cv.create_rectangle(c * sq + 3, r * sq + 3, (c + 1) * sq - 3, (r + 1) * sq - 3, outline="#1ed760", width=wd)
+        if reply is not None:
+            arrow(reply.from_square, reply.to_square, "#ff9f1a", sq * 0.09, "#3a2200", dash=(10, 6))
+        arrow(move.from_square, move.to_square, "#1ed760", sq * 0.17, "#06210f")
+
+    def hide(self):
+        if self.win is not None and self.visible:
+            self.win.withdraw()
+        self.visible = self._suspended = False
+        self._key = None
+
+    def hide_temp(self):
+        if self.win is not None and self.visible and not self._suspended:
+            self.win.withdraw()
+            self._suspended = True
+
+    def show_temp(self):
+        if self.win is not None and self.visible and self._suspended:
+            self.win.deiconify()
+            self._suspended = False
+
+    def destroy(self):
+        try:
+            if self.win is not None:
+                self.win.destroy()
+        except Exception:
+            pass
 
 
 # ====================================================================== Anwendung
@@ -773,8 +1005,6 @@ class Analyzer:
     def __init__(self, root):
         self.root = root
         root.title("Chess AI Analyzer")
-        root.geometry("1040x900")
-        root.minsize(880, 780)
 
         self.running = False
         self.engine = None
@@ -789,17 +1019,24 @@ class Analyzer:
         self._tls = threading.local()
         self.need_analysis = True
         self.analyzed_key = None
-        self.last_best_move = None
+        self._clear_best()
         self.consecutive_errors = 0
         self._engine_cfg_key = None
+        self.last_reply_move = None
+        self.overlay = BoardOverlay(root)
 
         self.engine_path = tk.StringVar()
         self.orientation_mode = tk.StringVar(value="auto")
         self.detected_side = tk.StringVar(value="unbekannt")
-        self.status = tk.StringVar(value="Brettbereich auswählen und im Startbild '2. Aktuelles Brett als Muster lernen' klicken.")
-        self.eval_text = tk.StringVar(value="Noch keine Stellung erkannt")
-        self.best_text = tk.StringVar(value="—")
-        self.best_move_label = tk.StringVar(value="Bester Zug für deine Seite: —")
+        self.status = StatusVar("Brettbereich auswählen und im Startbild '2. Aktuelles Brett als Muster lernen' klicken.")
+        self.eval_text = tk.StringVar(value="")
+        self.eval_val = tk.StringVar(value="—")
+        self.best_text = tk.StringVar(value="")
+        self.best_san = tk.StringVar(value="—")
+        self.best_move_label = tk.StringVar(value="Noch keine Analyse")
+        self.engine_disp = tk.StringVar(value="nicht ausgewählt")
+        self.overlay_on = tk.BooleanVar(value=False)
+        self.show_reply = tk.BooleanVar(value=True)
         self.turn_text = tk.StringVar(value="")
         self.fen = tk.StringVar(value="—")
         self.elo_mode = tk.StringVar(value="1500 (Mittel)")
@@ -809,6 +1046,10 @@ class Analyzer:
 
         self._load_config()
         self._ui()
+        root.update_idletasks()
+        w, h = max(1100, root.winfo_reqwidth()), root.winfo_reqheight()
+        root.geometry(f"{w}x{h}")
+        root.minsize(w, h)
         self._snapshot_settings()
         self._draw_board(None, False, None)
         if not self.vision.ready:
@@ -816,97 +1057,232 @@ class Analyzer:
         elif self.board_rect:
             self.status.set("Muster geladen. Brett ist vermutlich noch in Grundstellung? Sonst 'START' – die Stellung wird dann neu eingelesen.")
             self.session.reset()
+        self._sync_run_button()
         self._poll_ui()
 
     # ------------------------------------------------------------------ UI
+    def _apply_theme(self):
+        root = self.root
+        root.configure(bg=BG)
+        st = ttk.Style(root)
+        try:
+            st.theme_use("clam")
+        except tk.TclError:
+            pass
+        common = dict(fieldbackground=PANEL2, background=PANEL2, foreground=FG, bordercolor=BORDER,
+                      lightcolor=PANEL2, darkcolor=PANEL2, arrowcolor=MUTED, padding=5,
+                      selectbackground=PANEL2, selectforeground=FG)
+        st.configure("Dark.TCombobox", **common)
+        st.configure("Dark.TSpinbox", **common)
+        st.map("Dark.TCombobox", fieldbackground=[("readonly", PANEL2)], foreground=[("readonly", FG)],
+               background=[("active", "#2a3441")], arrowcolor=[("active", FG)],
+               selectbackground=[("readonly", PANEL2)], selectforeground=[("readonly", FG)])
+        st.map("Dark.TSpinbox", background=[("active", "#2a3441")], arrowcolor=[("active", FG)])
+        root.option_add("*TCombobox*Listbox.background", PANEL2)
+        root.option_add("*TCombobox*Listbox.foreground", FG)
+        root.option_add("*TCombobox*Listbox.selectBackground", ACCENT)
+        root.option_add("*TCombobox*Listbox.selectForeground", "#ffffff")
+        root.option_add("*TCombobox*Listbox.font", (FONT, 10))
+        try:
+            ico = make_app_icon(64)
+            self._icon_ref = ImageTk.PhotoImage(ico)
+            root.iconphoto(True, self._icon_ref)
+        except Exception:
+            pass
+        if sys.platform == "win32":                 # dunkle Titelleiste
+            try:
+                root.update()
+                hwnd = ctypes.windll.user32.GetParent(root.winfo_id()) or root.winfo_id()
+                val = ctypes.c_int(1)
+                for attr in (20, 19):
+                    if ctypes.windll.dwmapi.DwmSetWindowAttribute(hwnd, attr, ctypes.byref(val), 4) == 0:
+                        break
+            except Exception:
+                pass
+
+    def _card(self, parent, title=None, pad=16):
+        outer = tk.Frame(parent, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        inner = tk.Frame(outer, bg=PANEL)
+        inner.pack(fill="both", expand=True, padx=pad, pady=pad - 2)
+        if title:
+            tk.Label(inner, text=title, bg=PANEL, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", pady=(0, 8))
+        return outer, inner
+
     def _ui(self):
-        outer = ttk.Frame(self.root, padding=14)
-        outer.pack(fill="both", expand=True)
-        ttk.Label(outer, text="CHESS AI ANALYZER", font=("Segoe UI", 19, "bold")).pack(anchor="w")
-        ttk.Label(
-            outer,
-            text="Live-Analyse für deine (untere) Seite | Partieverfolgung mit legalen Zügen | Elo-Einstellung",
-            foreground="#666",
-        ).pack(anchor="w", pady=(0, 10))
+        self._apply_theme()
+        outer = tk.Frame(self.root, bg=BG)
+        outer.pack(fill="both", expand=True, padx=18, pady=14)
 
-        row = ttk.Frame(outer)
-        row.pack(fill="x", pady=4)
-        ttk.Button(row, text="1. Brettbereich auswählen", command=self.select_board).pack(side="left")
-        ttk.Button(row, text="2. Aktuelles Brett als Muster lernen", command=self.learn_current_board).pack(side="left", padx=8)
-        ttk.Button(row, text="Referenz (Fallback)", command=self.calibrate_reference).pack(side="left")
-        ttk.Button(row, text="Stockfish auswählen", command=self.choose_engine).pack(side="left", padx=8)
+        # ---- Kopfzeile
+        top = tk.Frame(outer, bg=BG)
+        top.pack(fill="x")
+        self._logo = ImageTk.PhotoImage(make_app_icon(44))
+        tk.Label(top, image=self._logo, bg=BG).pack(side="left")
+        tt = tk.Frame(top, bg=BG)
+        tt.pack(side="left", padx=12)
+        tk.Label(tt, text="Chess AI Analyzer", bg=BG, fg=FG, font=(FONT, 17, "bold")).pack(anchor="w")
+        tk.Label(tt, text="Live-Analyse · Partieverfolgung · Stockfish", bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
+        self.run_btn = FlatButton(top, "▶  Start", self._toggle_run, kind="primary", height=40, minwidth=130, size=11)
+        self.run_btn.pack(side="right")
 
-        er = ttk.Frame(outer)
-        er.pack(fill="x", pady=5)
-        ttk.Label(er, text="Stockfish:").pack(side="left")
-        ttk.Entry(er, textvariable=self.engine_path).pack(side="left", fill="x", expand=True, padx=6)
+        # ---- Statusleiste (unten, vor dem Inhalt packen, damit sie immer sichtbar bleibt)
+        bottom = tk.Frame(outer, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+        bottom.pack(side="bottom", fill="x", pady=(12, 0))
+        self.dot = tk.Canvas(bottom, width=14, height=14, bg=PANEL, highlightthickness=0, bd=0)
+        self.dot.pack(side="left", padx=(14, 8), pady=10)
+        self._dot_id = self.dot.create_oval(2, 2, 12, 12, fill=MUTED, outline="")
+        self.status_lbl = tk.Label(bottom, text="", bg=PANEL, fg=FG, font=(FONT, 10), anchor="w", justify="left")
+        self.status_lbl.pack(side="left", fill="x", expand=True, pady=8)
+        bottom.bind("<Configure>", lambda e: self.status_lbl.configure(wraplength=max(300, e.width - 60)))
+        self.status._cb = self._render_status
 
-        opts = ttk.Frame(outer)
-        opts.pack(fill="x", pady=6)
-        ttk.Label(opts, text="Spielstärke (Elo):").pack(side="left")
-        elo_cb = ttk.Combobox(opts, textvariable=self.elo_mode, values=ELO_PRESETS, state="readonly", width=26)
-        elo_cb.pack(side="left", padx=(5, 14))
-        elo_cb.bind("<<ComboboxSelected>>", lambda e: self._on_elo_change())
+        body = tk.Frame(outer, bg=BG)
+        body.pack(fill="both", expand=True, pady=(14, 0))
 
-        ttk.Label(opts, text="Intervall (s):").pack(side="left", padx=(0, 4))
-        ttk.Spinbox(opts, from_=0.5, to=10, increment=0.5, width=5, textvariable=self.interval, command=self._save).pack(side="left")
-
-        ttk.Label(opts, text="Brettlage:").pack(side="left", padx=(14, 4))
-        ob = ttk.Combobox(opts, textvariable=self.orientation_mode, values=["auto", "white", "black"], state="readonly", width=8)
-        ob.pack(side="left")
-        ob.bind("<<ComboboxSelected>>", lambda e: self._save())
-
-        ttk.Label(opts, text="Monitor:").pack(side="left", padx=(14, 4))
-        ttk.Spinbox(opts, from_=1, to=8, width=3, textvariable=self.monitor_idx, command=self._save).pack(side="left")
-
-        ttk.Label(opts, text="Deine Seite (unten):").pack(side="left", padx=(12, 3))
-        ttk.Label(opts, textvariable=self.detected_side, font=("Segoe UI", 9, "bold")).pack(side="left")
-
-        controls = ttk.Frame(outer)
-        controls.pack(fill="x", pady=8)
-        ttk.Button(controls, text="▶ START LIVE SCAN", command=self.start).pack(side="left")
-        ttk.Button(controls, text="■ STOP", command=self.stop).pack(side="left", padx=8)
-        ttk.Button(controls, text="Jetzt scannen", command=self.scan_once).pack(side="left")
-        ttk.Button(controls, text="Stellung neu einlesen", command=self.reset_round).pack(side="left", padx=8)
-        ttk.Button(controls, text="Debug speichern", command=self.save_debug).pack(side="left")
-        ttk.Checkbutton(
-            controls,
-            text="Nur analysieren, wenn ich am Zug bin",
-            variable=self.wait_opponent_move,
-            command=self._on_wait_change,
-        ).pack(side="left", padx=(14, 0))
-
-        ttk.Separator(outer).pack(fill="x", pady=10)
-
-        main = ttk.Frame(outer)
-        main.pack(fill="both", expand=True)
-
-        board_frame = ttk.Frame(main)
-        board_frame.pack(side="left", padx=(0, 16), anchor="n")
-        self.board_size = 384
-        self.board_canvas = tk.Canvas(
-            board_frame, width=self.board_size, height=self.board_size,
-            bg="#222", highlightthickness=1, highlightbackground="#444",
-        )
-        self.board_canvas.pack()
-        ttk.Label(board_frame, textvariable=self.turn_text, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(6, 0))
-
-        info_frame = ttk.Frame(main)
-        info_frame.pack(side="left", fill="both", expand=True)
-
-        ttk.Label(info_frame, text="Stellungsbewertung (deine Sicht)", font=("Segoe UI", 12, "bold")).pack(anchor="w")
-        self.bar = tk.Canvas(info_frame, height=28, bg="#222", highlightthickness=0)
-        self.bar.pack(fill="x", pady=5)
+        # ---- Links: Brett
+        left_card, left = self._card(body)
+        left_card.pack(side="left", anchor="n")
+        row = tk.Frame(left, bg=PANEL)
+        row.pack()
+        self.board_size = 448
+        self.bar = tk.Canvas(row, width=26, height=self.board_size, bg=PANEL, highlightthickness=0, bd=0)
+        self.bar.pack(side="left", padx=(0, 10))
         self.bar.bind("<Configure>", lambda e: self.draw_bar(self._bar_adv, self._bar_white))
         self._bar_adv, self._bar_white = 0.0, True
+        self.board_canvas = tk.Canvas(row, width=self.board_size, height=self.board_size, bg=PANEL2,
+                                      highlightthickness=0, bd=0)
+        self.board_canvas.pack(side="left")
+        info = tk.Frame(left, bg=PANEL)
+        info.pack(fill="x", pady=(10, 0))
+        tk.Label(info, textvariable=self.turn_text, bg=PANEL, fg=FG, font=(FONT, 10, "bold")).pack(side="left")
+        tk.Label(info, textvariable=self.detected_side, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right")
 
-        ttk.Label(info_frame, textvariable=self.eval_text, font=("Segoe UI", 15, "bold")).pack(anchor="w", pady=(6, 4))
-        ttk.Label(info_frame, textvariable=self.best_move_label, font=("Segoe UI", 13, "bold"), foreground="#176b38").pack(anchor="w", pady=(6, 4))
-        ttk.Label(info_frame, text="Beste Fortsetzung", font=("Segoe UI", 11, "bold")).pack(anchor="w", pady=(10, 0))
-        ttk.Label(info_frame, textvariable=self.best_text, font=("Consolas", 11), wraplength=490).pack(anchor="w", pady=4)
-        ttk.Label(info_frame, text="Erkannte Stellung (FEN)", font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(10, 0))
-        ttk.Entry(info_frame, textvariable=self.fen, state="readonly").pack(fill="x", pady=4)
-        ttk.Label(info_frame, textvariable=self.status, foreground="#176b38", wraplength=490).pack(anchor="w", pady=(12, 0))
+        # ---- Rechts
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+
+        c1, f1 = self._card(right, "BESTER ZUG")
+        c1.pack(fill="x")
+        tk.Label(f1, textvariable=self.best_move_label, bg=PANEL, fg=MUTED, font=(FONT, 10)).pack(anchor="w")
+        tk.Label(f1, textvariable=self.best_san, bg=PANEL, fg=ACCENT_H, font=(FONT, 34, "bold")).pack(anchor="w", pady=(0, 2))
+        ev = tk.Frame(f1, bg=PANEL)
+        ev.pack(fill="x")
+        tk.Label(ev, textvariable=self.eval_val, bg=PANEL, fg=FG, font=(FONT, 20, "bold")).pack(side="left")
+        tk.Label(ev, textvariable=self.eval_text, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=12, pady=(8, 0))
+        self.pv_label = tk.Label(f1, textvariable=self.best_text, bg=PANEL, fg="#c9d1d9", font=(MONO, 10),
+                                 justify="left", anchor="w", wraplength=420)
+        self.pv_label.pack(fill="x", pady=(8, 6))
+        c1.bind("<Configure>", lambda e: self.pv_label.configure(wraplength=max(200, e.width - 40)))
+        fen = tk.Entry(f1, textvariable=self.fen, state="readonly", readonlybackground=PANEL2, fg=MUTED, relief="flat",
+                       bd=0, highlightthickness=1, highlightbackground=BORDER, highlightcolor=BORDER, font=(MONO, 9))
+        fen.pack(fill="x", ipady=4)
+
+        c2, f2 = self._card(right, "EINRICHTUNG")
+        c2.pack(fill="x", pady=(12, 0))
+        r = tk.Frame(f2, bg=PANEL)
+        r.pack(fill="x")
+        FlatButton(r, "①  Brett wählen", self.select_board).pack(side="left")
+        FlatButton(r, "②  Muster lernen", self.learn_current_board).pack(side="left", padx=8)
+        r2 = tk.Frame(f2, bg=PANEL)
+        r2.pack(fill="x", pady=(10, 0))
+        FlatButton(r2, "③  Stockfish wählen", self.choose_engine).pack(side="left")
+        tk.Label(r2, textvariable=self.engine_disp, bg=PANEL, fg=MUTED, font=(FONT, 9), anchor="w").pack(side="left", padx=10)
+
+        c3, f3 = self._card(right, "EINSTELLUNGEN")
+        c3.pack(fill="x", pady=(12, 0))
+        g = tk.Frame(f3, bg=PANEL)
+        g.pack(fill="x")
+        g.columnconfigure(1, weight=1)
+        tk.Label(g, text="Spielstärke", bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(row=0, column=0, sticky="w", pady=3)
+        elo_cb = ttk.Combobox(g, textvariable=self.elo_mode, values=ELO_PRESETS, state="readonly", width=28, style="Dark.TCombobox")
+        elo_cb.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(10, 0), pady=3)
+        elo_cb.bind("<<ComboboxSelected>>", lambda e: self._on_elo_change())
+        tk.Label(g, text="Intervall (s)", bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(row=1, column=0, sticky="w", pady=3)
+        ttk.Spinbox(g, from_=0.5, to=10, increment=0.5, width=6, textvariable=self.interval, command=self._save,
+                    style="Dark.TSpinbox").grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
+        tk.Label(g, text="Monitor", bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(row=1, column=2, sticky="e", padx=(12, 0))
+        ttk.Spinbox(g, from_=1, to=8, width=4, textvariable=self.monitor_idx, command=self._save,
+                    style="Dark.TSpinbox").grid(row=1, column=3, sticky="e", padx=(8, 0), pady=3)
+        tk.Label(g, text="Brettlage", bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(row=2, column=0, sticky="w", pady=3)
+        ob = ttk.Combobox(g, textvariable=self.orientation_mode, values=["auto", "white", "black"], state="readonly",
+                          width=10, style="Dark.TCombobox")
+        ob.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
+        ob.bind("<<ComboboxSelected>>", lambda e: self._save())
+        tk.Frame(f3, bg=BORDER, height=1).pack(fill="x", pady=10)
+        ToggleRow(f3, "Nur analysieren, wenn ich am Zug bin", self.wait_opponent_move, self._on_wait_change).pack(anchor="w", pady=3)
+        ToggleRow(f3, "Overlay mit Pfeil auf dem Brett   (F2)", self.overlay_on, self._on_overlay_toggle).pack(anchor="w", pady=3)
+        ToggleRow(f3, "Erwartete Antwort des Gegners als zweiten Pfeil", self.show_reply, self._on_overlay_toggle).pack(anchor="w", pady=3)
+
+        r3 = tk.Frame(right, bg=BG)
+        r3.pack(fill="x", pady=(12, 0))
+        FlatButton(r3, "Jetzt scannen", self.scan_once, kind="ghost").pack(side="left")
+        FlatButton(r3, "Stellung neu einlesen", self.reset_round, kind="ghost").pack(side="left", padx=8)
+        FlatButton(r3, "Debug speichern", self.save_debug, kind="ghost").pack(side="left")
+
+        self.engine_path.trace_add("write", lambda *a: self._update_engine_disp())
+        self._update_engine_disp()
+        self.root.bind("<F2>", lambda e: (self.overlay_on.set(not self.overlay_on.get()), self._on_overlay_toggle()))
+
+    def _update_engine_disp(self):
+        p = self.engine_path.get().strip()
+        self.engine_disp.set(os.path.basename(p) if p else "nicht ausgewählt")
+
+    def _render_status(self, text):
+        low = text.lower()
+        if low.startswith("fehler") or "fehlt" in low:
+            col = DANGER
+        elif any(k in low for k in ("übersprungen", "unklar", "nicht erkennbar", "hinweis", "vorbehalt")):
+            col = WARN
+        elif any(k in low for k in ("warte", "berechne", "änderung erkannt", "eingelesen –", "wird eingelesen")):
+            col = BLUE
+        else:
+            col = ACCENT if self.running else MUTED
+        try:
+            self.status_lbl.configure(text=text)
+            self.dot.itemconfigure(self._dot_id, fill=col)
+        except tk.TclError:
+            pass
+
+    def _sync_run_button(self):
+        if self.running:
+            self.run_btn.set("■  Stopp", "danger")
+        else:
+            self.run_btn.set("▶  Start", "primary")
+
+    def _toggle_run(self):
+        if self.running:
+            self.stop()
+        else:
+            self.start()
+
+    def _on_overlay_toggle(self):
+        if self.overlay_on.get() and not BoardOverlay.supported():
+            self.overlay_on.set(False)
+            messagebox.showinfo("Overlay", "Das Overlay ist aktuell nur unter Windows verfügbar.")
+        self._save()
+        self._refresh_overlay()
+
+    def _refresh_overlay(self):
+        ov = self.overlay
+        want = (bool(self.overlay_on.get()) and self.board_rect and self.last_best_move is not None
+                and self.session.tracker.synced)
+        if not want:
+            if ov.visible:
+                ov.hide()
+            return
+        try:
+            mons = self._sct().monitors
+            mon = mons[min(max(1, int(self.settings.get("monitor", 1))), len(mons) - 1)]
+            x, y, w, h = self.board_rect
+            n = min(w, h)
+            reply = self.last_reply_move if self.show_reply.get() else None
+            ov.show((mon["left"] + x, mon["top"] + y, n, n), self.session.tracker.flipped, self.last_best_move, reply)
+        except Exception:
+            traceback.print_exc()
+
+    def _clear_best(self):
+        self.last_best_move = None
+        self.last_reply_move = None
 
     # ------------------------------------------------------------------ Thread-sichere UI-Hilfen
     def ui(self, fn):
@@ -926,6 +1302,7 @@ class Analyzer:
         except queue.Empty:
             pass
         self._snapshot_settings()
+        self._refresh_overlay()
         self.root.after(80, self._poll_ui)
 
     def _snapshot_settings(self):
@@ -968,6 +1345,8 @@ class Analyzer:
                 if d.get("orientation_mode") in ("auto", "white", "black"):
                     self.orientation_mode.set(d["orientation_mode"])
                 self.monitor_idx.set(int(d.get("monitor", 1)))
+                self.overlay_on.set(bool(d.get("overlay_on", False)))
+                self.show_reply.set(bool(d.get("show_reply", True)))
             except Exception:
                 traceback.print_exc()
         if os.path.exists(TEMPLATES):
@@ -989,6 +1368,8 @@ class Analyzer:
             "interval": self._safe_get(self.interval, 1.0),
             "orientation_mode": self.orientation_mode.get(),
             "monitor": self._safe_get(self.monitor_idx, 1),
+            "overlay_on": bool(self.overlay_on.get()),
+            "show_reply": bool(self.show_reply.get()),
         }
         try:
             with open(CONFIG, "w", encoding="utf-8") as f:
@@ -1029,6 +1410,28 @@ class Analyzer:
         return sct
 
     def _grab_screen(self):
+        ov = self.overlay
+        hide = ov.visible and not ov.excluded
+        on_main = threading.current_thread() is threading.main_thread()
+        if hide:                                   # Fallback: Overlay kurz ausblenden, damit es nicht mitgelesen wird
+            if on_main:
+                ov.hide_temp()
+                self.root.update_idletasks()
+            else:
+                ev = threading.Event()
+                self.ui(lambda: (ov.hide_temp(), ev.set()))
+                ev.wait(1.0)
+            time.sleep(0.06)
+        try:
+            return self._grab_raw()
+        finally:
+            if hide:
+                if on_main:
+                    ov.show_temp()
+                else:
+                    self.ui(ov.show_temp)
+
+    def _grab_raw(self):
         for attempt in (0, 1):
             try:
                 sct = self._sct()
@@ -1166,7 +1569,7 @@ class Analyzer:
             self.session.start_new(flipped)
         self.need_analysis = True
         self.analyzed_key = None
-        self.last_best_move = None
+        self._clear_best()
         side = "Schwarz unten" if flipped else "Weiß unten"
         self.detected_side.set(side)
         changed = ""
@@ -1187,25 +1590,6 @@ class Analyzer:
         else:
             messagebox.showinfo("Gelernt", f"Muster inkl. Farbkalibrierung gespeichert ({side}).")
 
-    def calibrate_reference(self):
-        if not os.path.exists(REFERENCE):
-            messagebox.showerror("Referenz fehlt", "reference_board.webp fehlt im Programmordner.")
-            return
-        ref = _read_image(REFERENCE)
-        if ref is None:
-            messagebox.showerror("Referenz fehlerhaft", "reference_board.webp konnte nicht geladen werden.")
-            return
-        rh, rw = ref.shape[:2]
-        ref = ref[6: min(rh, 1001), 8: min(rw, 1005)]
-        ref = cv2.resize(ref, (BOARD_PX, BOARD_PX), interpolation=cv2.INTER_AREA)
-        try:
-            with self.state_lock:
-                flipped, info = self.vision.learn(ref)
-        except Exception as e:
-            messagebox.showerror("Kalibrierung", str(e))
-            return
-        self._after_learn(flipped, info, "Referenzmuster")
-
     def learn_current_board(self):
         try:
             self._snapshot_settings()
@@ -1225,21 +1609,23 @@ class Analyzer:
             self.session.reset()
         self.need_analysis = True
         self.analyzed_key = None
-        self.last_best_move = None
+        self._clear_best()
         self.status.set("Stellung wird beim nächsten Scan neu eingelesen (Annahme: du bist am Zug).")
 
     def start(self):
         if self.running:
             return
         if not self.vision.ready:
-            messagebox.showinfo("Muster fehlen", "Bitte zuerst '2. Aktuelles Brett als Muster lernen' (oder Referenz) nutzen.")
+            messagebox.showinfo("Muster fehlen", "Bitte zuerst ② 'Muster lernen' (Brett in Grundstellung) ausführen.")
             return
         self.running = True
+        self._sync_run_button()
         self.status.set("Live-Scan läuft …")
         threading.Thread(target=self._loop, daemon=True).start()
 
     def stop(self):
         self.running = False
+        self._sync_run_button()
         self.status.set("Live-Scan gestoppt.")
 
     def scan_once(self):
@@ -1294,7 +1680,7 @@ class Analyzer:
 
         if kind in ("moved", "newgame", "resynced"):
             self.need_analysis = True
-            self.last_best_move = None
+            self._clear_best()
             if kind == "moved" and res.get("sans"):
                 who = "Du" if self._last_mover_is_me(tracker, len(res["sans"])) else "Gegner"
                 self.say(f"{who}: {' '.join(res['sans'])}")
@@ -1327,9 +1713,9 @@ class Analyzer:
         if wait_mode and board.turn != my_color:
             if self.need_analysis:
                 self.need_analysis = False
-                self.last_best_move = None
+                self._clear_best()
                 self._show_tracker_board()
-                self.ui(lambda: self.best_move_label.set("Bester Zug für dich: — (Gegner ist am Zug)"))
+                self.ui(lambda: (self.best_san.set("—"), self.best_move_label.set("Gegner ist am Zug"), self.best_text.set(""), self.eval_val.set(self.eval_val.get())))
                 if kind not in ("moved",):
                     self.say("Warte auf Gegnerzug …")
             return
@@ -1368,9 +1754,9 @@ class Analyzer:
             txt = "Patt"
         else:
             txt = f"Partie beendet ({res})"
-        self.last_best_move = None
+        self._clear_best()
         b, fl = board.copy(), self.session.tracker.flipped
-        self.ui(lambda: (self._draw_board(b, fl, None), self.best_move_label.set(txt), self.best_text.set("—")))
+        self.ui(lambda: (self._draw_board(b, fl, None), self.best_san.set("—"), self.best_move_label.set(txt), self.best_text.set("")))
 
     def _draw_board(self, board, flipped, best_move):
         c = self.board_canvas
@@ -1382,15 +1768,22 @@ class Analyzer:
         if best_move is not None:
             from_rc = sq_to_img(best_move.from_square, flipped)
             to_rc = sq_to_img(best_move.to_square, flipped)
+        small = (FONT, max(7, int(sq * 0.16)), "bold")
         for r in range(8):
             for col in range(8):
                 x0, y0 = col * sq, r * sq
-                color = light if (r + col) % 2 == 0 else dark
+                is_light = (r + col) % 2 == 0
+                color = light if is_light else dark
                 if (r, col) == from_rc:
                     color = hl_from
                 elif (r, col) == to_rc:
                     color = hl_to
                 c.create_rectangle(x0, y0, x0 + sq, y0 + sq, fill=color, outline="")
+                tc = dark if is_light else light
+                if col == 0:
+                    c.create_text(x0 + 3, y0 + 2, anchor="nw", text=str(chess.square_rank(img_to_sq(r, 0, flipped)) + 1), fill=tc, font=small)
+                if r == 7:
+                    c.create_text(x0 + sq - 3, y0 + sq - 2, anchor="se", text="abcdefgh"[chess.square_file(img_to_sq(7, col, flipped))], fill=tc, font=small)
                 if board is None:
                     continue
                 piece = board.piece_at(img_to_sq(r, col, flipped))
@@ -1399,25 +1792,28 @@ class Analyzer:
                     glyph = UNICODE_PIECES.get(sym, sym)
                     fg = "#ffffff" if sym.isupper() else "#111111"
                     oc = "#111111" if sym.isupper() else "#eeeeee"
-                    font = ("Segoe UI Symbol", int(sq * 0.68))
+                    font = ("Segoe UI Symbol", int(sq * 0.7))
                     c.create_text(x0 + sq / 2 + 1, y0 + sq / 2 + 1, text=glyph, font=font, fill=oc)
                     c.create_text(x0 + sq / 2, y0 + sq / 2, text=glyph, font=font, fill=fg)
         if from_rc and to_rc:
             fx, fy = from_rc[1] * sq + sq / 2, from_rc[0] * sq + sq / 2
             tx, ty = to_rc[1] * sq + sq / 2, to_rc[0] * sq + sq / 2
-            c.create_line(fx, fy, tx, ty, arrow=tk.LAST, arrowshape=(14, 16, 6), width=6,
-                          fill="#1f9d55", capstyle=tk.ROUND)
+            c.create_line(fx, fy, tx, ty, arrow=tk.LAST, arrowshape=(sq * 0.3, sq * 0.36, sq * 0.16),
+                          width=sq * 0.15, fill="#1f9d55", capstyle=tk.ROUND)
 
     def draw_bar(self, adv, side_is_white=True):
         self._bar_adv, self._bar_white = adv, side_is_white
-        self.bar.delete("all")
-        w = max(1, self.bar.winfo_width())
-        h = max(1, self.bar.winfo_height())
-        split = int(w * (0.5 + max(-1, min(1, adv)) / 2))
-        self.bar.create_rectangle(0, 0, split, h, fill="#1f9d55", outline="")
-        self.bar.create_rectangle(split, 0, w, h, fill="#333", outline="")
-        self.bar.create_text(8, h / 2, anchor="w", text="DU (WEISS)" if side_is_white else "DU (SCHWARZ)", fill="#fff")
-        self.bar.create_text(w - 8, h / 2, anchor="e", text="GEGNER", fill="#fff")
+        c = self.bar
+        c.delete("all")
+        w = max(1, c.winfo_width())
+        h = max(1, c.winfo_height())
+        frac = 0.5 + max(-1.0, min(1.0, adv)) / 2        # Anteil "ich" (unten)
+        split = int(h * (1 - frac))
+        c.create_rectangle(0, 0, w, h, fill="#2b3440", outline="")
+        c.create_rectangle(0, split, w, h, fill=ACCENT, outline="")
+        c.create_line(0, h // 2, w, h // 2, fill=BG)
+        c.create_text(w / 2, h - 10, text="DU", fill="#ffffff", font=(FONT, 8, "bold"))
+        c.create_text(w / 2, 10, text="GEG", fill="#c9d1d9", font=(FONT, 8, "bold"))
 
     # ------------------------------------------------------------------ Engine
     def _close_engine(self):
@@ -1531,27 +1927,33 @@ class Analyzer:
         if move is not None:
             piece = board.piece_at(move.from_square)
             glyph = UNICODE_PIECES.get(piece.symbol(), "") if piece else ""
-            who = "dich" if board.turn == my_color else "Gegner"
-            move_text = (f"Bester Zug für {who}: {glyph} {board.san(move)} "
-                         f"({chess.square_name(move.from_square)} → {chess.square_name(move.to_square)})")
+            who = "dich" if board.turn == my_color else "den Gegner"
+            big = f"{glyph} {board.san(move)}".strip()
+            cap = (f"Bester Zug für {who} · {chess.square_name(move.from_square)} → "
+                   f"{chess.square_name(move.to_square)}")
         else:
-            move_text = "Bester Zug: —"
+            big, cap = "—", "Kein Zug verfügbar"
         side_white = my_color == chess.WHITE
         elo_short = self.settings.get("elo", "").split()[0]
         side_name = "Weiß" if side_white else "Schwarz"
         fen = board.fen()
+        reply = pv[1] if (move is not None and len(pv) > 1 and pv[0] == move) else None
         self.analyzed_key = key
         self.need_analysis = False
         self.last_best_move = move
+        self.last_reply_move = reply
 
         def show():
-            self.eval_text.set(f"Bewertung ({side_name}, {elo_short}): {val}")
-            self.best_move_label.set(move_text)
+            self.eval_val.set(val)
+            self.eval_text.set(f"für {side_name} · Elo {elo_short}")
+            self.best_san.set(big)
+            self.best_move_label.set(cap)
             self.best_text.set(pv_text or "Keine Fortsetzung verfügbar")
             self.fen.set(fen)
             self.draw_bar(bar, side_white)
             self._draw_board(board, flipped, move)
             self.status.set("Analyse aktuell." if board.turn == my_color else "Analyse für die Gegenseite (Option 'Nur wenn ich am Zug bin' aus).")
+            self._refresh_overlay()
 
         self.ui(show)
 
@@ -1594,6 +1996,7 @@ class Analyzer:
 
     def close(self):
         self.running = False
+        self.overlay.destroy()
         try:
             if self.engine:
                 self.engine.quit()
@@ -1605,6 +2008,10 @@ class Analyzer:
 def _enable_dpi_awareness():
     if sys.platform != "win32":
         return
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ChessAIAnalyzer.App")   # eigenes Taskleisten-Icon
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
