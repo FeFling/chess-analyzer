@@ -561,18 +561,19 @@ class GameTracker:
 # ====================================================================== Sitzung (Zustandsautomat pro Scan)
 class Session:
     CONFIRM = 2          # gleiche Entscheidung in so vielen aufeinanderfolgenden Frames
+    CONFIRM_SECS = 0.10  # ... und mindestens so lange stabil (Schutz vor Zwischenbildern der Zuganimation)
     LOST_AFTER = 4       # so viele unklare Frames mit deutlicher Abweichung -> neu synchronisieren
 
     def __init__(self, vision):
         self.vision = vision
         self.tracker = GameTracker()
-        self._pend_key, self._pend_n = None, 0
+        self._pend_key, self._pend_n, self._pend_t0 = None, 0, 0.0
         self._lost_n = 0
         self._sync_key, self._sync_n = None, 0
 
     def reset(self):
         self.tracker = GameTracker()
-        self._pend_key, self._pend_n = None, 0
+        self._pend_key, self._pend_n, self._pend_t0 = None, 0, 0.0
         self._lost_n = 0
         self._sync_key, self._sync_n = None, 0
 
@@ -617,11 +618,12 @@ class Session:
             return dict(kind="same")
         if dec.kind in ("moves", "newgame"):
             self._lost_n = 0
+            now = time.monotonic()
             if dec.key == self._pend_key:
                 self._pend_n += 1
             else:
-                self._pend_key, self._pend_n = dec.key, 1
-            if self._pend_n >= self.CONFIRM:
+                self._pend_key, self._pend_n, self._pend_t0 = dec.key, 1, now
+            if self._pend_n >= self.CONFIRM and now - self._pend_t0 >= self.CONFIRM_SECS:
                 self._pend_key, self._pend_n = None, 0
                 sans = tr.apply(dec, obs)
                 return dict(kind="newgame" if dec.kind == "newgame" else "moved", sans=sans, decision=dec)
@@ -719,6 +721,131 @@ def refine_board_rect(screen, rect):
     return int(round(X0 + ox)), int(round(Y0 + oy)), int(round(8 * p)), info
 
 
+# ====================================================================== Automatische Brett-Erkennung
+def _junction_points(gray, p=3, thr=16.0):
+    """Findet X-Kreuzungen (4 Quadranten hell/dunkel abwechselnd) - Merkmal eines Schachbretts."""
+    g = gray.astype(np.float32)
+    M = cv2.boxFilter(g, -1, (p, p), normalize=True, borderType=cv2.BORDER_REPLICATE)
+    c = (p + 1) // 2
+    H, W = M.shape
+
+    def sh(dy, dx):
+        return M[c + dy: H - c + dy, c + dx: W - c + dx]
+
+    tl, tr, bl, br = sh(-c, -c), sh(-c, c - 1), sh(c - 1, -c), sh(c - 1, c - 1)
+    S = np.minimum.reduce([np.abs(tl - tr), np.abs(tl - bl), np.abs(br - tr), np.abs(br - bl)])
+    S = S - 0.5 * (np.abs(tl - br) + np.abs(tr - bl))
+    S = np.maximum(S, 0)
+    k = np.ones((5, 5), np.uint8)
+    peak = (S == cv2.dilate(S, k)) & (S > thr)
+    ys, xs = np.nonzero(peak)
+    return np.stack([xs + c, ys + c], axis=1).astype(np.float32), S[ys, xs]
+
+
+def detect_board(screen, min_size=240, exclude=()):
+    """Sucht ein 8x8-Schachbrett im Screenshot (BGR). Gibt (x, y, size, info) in Bildpunkten zurück oder None."""
+    H0, W0 = screen.shape[:2]
+    f = 2 if max(H0, W0) > 1000 else 1
+    gray = cv2.cvtColor(np.ascontiguousarray(screen[:, :, :3]), cv2.COLOR_BGR2GRAY)
+    if f > 1:
+        gray = cv2.resize(gray, (W0 // f, H0 // f), interpolation=cv2.INTER_AREA)
+    pts, _ = _junction_points(gray, p=3 if f > 1 else 4)
+    for (ex, ey, ew, eh) in exclude:                 # z.B. das eigene Programmfenster
+        keep = ~((pts[:, 0] >= ex / f) & (pts[:, 0] <= (ex + ew) / f) & (pts[:, 1] >= ey / f) & (pts[:, 1] <= (ey + eh) / f))
+        pts = pts[keep]
+    n = len(pts)
+    if n < 30 or n > 20000:
+        return None
+    if n > 4000:                                    # sehr unruhiger Bildschirm: nur die stärksten
+        pts = pts[:4000]
+        n = 4000
+    # Abstands-Abstimmung: Punkte in gleicher Zeile/Spalte im Abstand = Feldgröße
+    dx = pts[None, :, 0] - pts[:, None, 0]
+    dy = pts[None, :, 1] - pts[:, None, 1]
+    lo, hi = max(8, min_size // 8 // f), 160 // f + 20
+    votes = np.zeros(hi + 2, np.float32)
+    for a, b in ((np.abs(dy) <= 1.5, dx), (np.abs(dx) <= 1.5, dy)):
+        m = a & (b >= lo) & (b <= hi)
+        v = np.round(b[m]).astype(np.int32)
+        votes += np.bincount(v, minlength=hi + 2)[: hi + 2]
+    votes = votes + np.roll(votes, 1) + np.roll(votes, -1)
+    cand = [int(i) for i in np.argsort(-votes)[:6] if votes[i] > 40]
+    best = None
+    occ = np.zeros(gray.shape, np.uint8)
+    xi, yi = pts[:, 0].astype(int), pts[:, 1].astype(int)
+    for s0 in cand:
+        r = max(2, int(0.12 * s0))
+        occ[:] = 0
+        occ[yi, xi] = 1
+        occd = cv2.dilate(occ, np.ones((2 * r + 1, 2 * r + 1), np.uint8))
+        for s in (s0 - 0.5, s0, s0 + 0.5):
+            ii, jj = np.meshgrid(np.arange(7), np.arange(7), indexing="ij")
+            ox = pts[:, 0:1] + ii.ravel()[None, :] * s
+            oy = pts[:, 1:2] + jj.ravel()[None, :] * s
+            ix = np.clip(np.round(ox).astype(int), 0, gray.shape[1] - 1)
+            iy = np.clip(np.round(oy).astype(int), 0, gray.shape[0] - 1)
+            inside = (ox < gray.shape[1]) & (oy < gray.shape[0])
+            hits = (occd[iy, ix] > 0) & inside
+            score = hits.sum(axis=1)
+            k = int(np.argmax(score))
+            if best is None or (int(score[k]), s) > (best[0], best[3]):
+                best = (int(score[k]), float(pts[k, 0]), float(pts[k, 1]), float(s))
+    if best is None or best[0] < 34:
+        return None
+    hits, x0, y0, s = best
+    size = 8 * s * f
+    if size < min_size:
+        return None
+    rect = (int(round((x0 - s) * f)), int(round((y0 - s) * f)), int(round(size)))
+    ref = refine_board_rect(screen, (rect[0], rect[1], rect[2], rect[2]))
+    if ref is not None and max(abs(ref[0] - rect[0]), abs(ref[1] - rect[1]), abs(ref[2] - rect[2])) <= 0.1 * rect[2]:
+        return ref[0], ref[1], ref[2], dict(hits=hits, refined=True)
+    return rect[0], rect[1], rect[2], dict(hits=hits, refined=False)
+
+
+def looks_like_start(img):
+    """Prüft (ohne gelernte Muster), ob ein normalisiertes Brettbild die Grundstellung zeigt."""
+    cells = BoardVision.cells(img)
+    feats = [BoardVision._features(c) for c in cells]
+    e = np.array([f[1] for f in feats]).reshape(8, 8)
+    luma = np.array([f[2] for f in feats]).reshape(8, 8)
+    vec = np.array([f[0] / max(np.linalg.norm(f[0]), 1e-6) for f in feats]).reshape(8, 8, -1)
+    full = e[[0, 1, 6, 7]]
+    ref = float(np.median(full))
+    info = dict(ok=False)
+    if ref <= 0 or full.min() < 0.22 * ref or e[2:6].max() > 0.15 * ref:
+        info["why"] = "Belegung passt nicht zur Grundstellung"
+        return False, info
+    top, bot = float(np.median(luma[[0, 1]])), float(np.median(luma[[6, 7]]))
+    if abs(top - bot) < 40:
+        info["why"] = "Farben der Seiten nicht unterscheidbar"
+        return False, info
+    mid = 0.5 * (top + bot)
+    side_top = luma[[0, 1]] > mid
+    side_bot = luma[[6, 7]] > mid
+    if top > bot:
+        agree = side_top.sum() + (~side_bot).sum()
+    else:
+        agree = (~side_top).sum() + side_bot.sum()
+    if agree < 30:
+        info["why"] = "Farben je Seite uneinheitlich"
+        return False, info
+    sims = []
+    for r in (1, 6):                                        # Bauernreihen: alle gleich
+        v = vec[r]
+        c = v @ v.T
+        sims.append(float((c.sum() - 8) / 56))
+    for r in (0, 7):                                        # Grundreihen symmetrisch
+        for a, b in ((0, 7), (1, 6), (2, 5)):
+            sims.append(float(vec[r, a] @ vec[r, b]))
+    info.update(min_sim=min(sims), mean_sim=float(np.mean(sims)))
+    if min(sims) < 0.6 or np.mean(sims) < 0.8:
+        info["why"] = "Figuren sehen nicht wie die Grundstellung aus"
+        return False, info
+    info["ok"] = True
+    return True, info
+
+
 
 # ====================================================================== Spielstärke
 ELO_PRESETS = [
@@ -737,7 +864,7 @@ ELO_PRESETS = [
 def elo_params(txt):
     """-> (UCI_LimitStrength, UCI_Elo, depth, time)"""
     if txt.startswith("Max"):
-        return (False, None, 18, 8.0)
+        return (False, None, 20, 3.0)
     try:
         elo = int(txt.split()[0])
     except Exception:
@@ -869,22 +996,255 @@ class ToggleRow(tk.Frame):
         self.sw.create_oval(x - 8, 3, x + 8, 19, fill="#ffffff", outline="")
 
 
+class _Win32Layer:
+    """Natives, pixelweise transparentes, klick-durchlässiges Fenster (nur Windows)."""
+    CLASS_NAME = "ChessAIAnalyzerOverlay"
+
+    def __init__(self):
+        from ctypes import wintypes as wt
+        if sys.platform != "win32":
+            raise OSError("nur Windows")
+        self.wt = wt
+        u = self.u = ctypes.WinDLL("user32", use_last_error=True)
+        g = self.g = ctypes.WinDLL("gdi32", use_last_error=True)
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+
+        class BITMAPINFOHEADER(ctypes.Structure):
+            _fields_ = [("biSize", wt.DWORD), ("biWidth", wt.LONG), ("biHeight", wt.LONG), ("biPlanes", wt.WORD),
+                        ("biBitCount", wt.WORD), ("biCompression", wt.DWORD), ("biSizeImage", wt.DWORD),
+                        ("biXPelsPerMeter", wt.LONG), ("biYPelsPerMeter", wt.LONG), ("biClrUsed", wt.DWORD),
+                        ("biClrImportant", wt.DWORD)]
+
+        class BITMAPINFO(ctypes.Structure):
+            _fields_ = [("bmiHeader", BITMAPINFOHEADER), ("bmiColors", wt.DWORD * 1)]
+
+        class BLENDFUNCTION(ctypes.Structure):
+            _fields_ = [("BlendOp", ctypes.c_ubyte), ("BlendFlags", ctypes.c_ubyte),
+                        ("SourceConstantAlpha", ctypes.c_ubyte), ("AlphaFormat", ctypes.c_ubyte)]
+
+        WNDPROC = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM)
+
+        class WNDCLASSW(ctypes.Structure):
+            _fields_ = [("style", wt.UINT), ("lpfnWndProc", WNDPROC), ("cbClsExtra", ctypes.c_int),
+                        ("cbWndExtra", ctypes.c_int), ("hInstance", wt.HINSTANCE), ("hIcon", wt.HICON),
+                        ("hCursor", wt.HANDLE), ("hbrBackground", wt.HBRUSH), ("lpszMenuName", wt.LPCWSTR),
+                        ("lpszClassName", wt.LPCWSTR)]
+
+        self.BITMAPINFO, self.BLENDFUNCTION = BITMAPINFO, BLENDFUNCTION
+        u.DefWindowProcW.argtypes = [wt.HWND, wt.UINT, wt.WPARAM, wt.LPARAM]
+        u.DefWindowProcW.restype = ctypes.c_ssize_t
+        u.RegisterClassW.argtypes, u.RegisterClassW.restype = [ctypes.POINTER(WNDCLASSW)], wt.ATOM
+        u.CreateWindowExW.argtypes = [wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD, ctypes.c_int, ctypes.c_int,
+                                      ctypes.c_int, ctypes.c_int, wt.HWND, wt.HMENU, wt.HINSTANCE, wt.LPVOID]
+        u.CreateWindowExW.restype = wt.HWND
+        u.ShowWindow.argtypes, u.ShowWindow.restype = [wt.HWND, ctypes.c_int], wt.BOOL
+        u.DestroyWindow.argtypes, u.DestroyWindow.restype = [wt.HWND], wt.BOOL
+        u.GetDC.argtypes, u.GetDC.restype = [wt.HWND], wt.HDC
+        u.ReleaseDC.argtypes, u.ReleaseDC.restype = [wt.HWND, wt.HDC], ctypes.c_int
+        u.SetWindowPos.argtypes = [wt.HWND, wt.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, wt.UINT]
+        u.SetWindowPos.restype = wt.BOOL
+        u.SetWindowDisplayAffinity.argtypes, u.SetWindowDisplayAffinity.restype = [wt.HWND, wt.DWORD], wt.BOOL
+        u.UpdateLayeredWindow.argtypes = [wt.HWND, wt.HDC, ctypes.POINTER(wt.POINT), ctypes.POINTER(wt.SIZE), wt.HDC,
+                                          ctypes.POINTER(wt.POINT), wt.COLORREF, ctypes.POINTER(BLENDFUNCTION), wt.DWORD]
+        u.UpdateLayeredWindow.restype = wt.BOOL
+        g.CreateCompatibleDC.argtypes, g.CreateCompatibleDC.restype = [wt.HDC], wt.HDC
+        g.CreateDIBSection.argtypes = [wt.HDC, ctypes.POINTER(BITMAPINFO), wt.UINT, ctypes.POINTER(ctypes.c_void_p),
+                                       wt.HANDLE, wt.DWORD]
+        g.CreateDIBSection.restype = wt.HBITMAP
+        g.SelectObject.argtypes, g.SelectObject.restype = [wt.HDC, wt.HGDIOBJ], wt.HGDIOBJ
+        g.DeleteObject.argtypes, g.DeleteObject.restype = [wt.HGDIOBJ], wt.BOOL
+        g.DeleteDC.argtypes, g.DeleteDC.restype = [wt.HDC], wt.BOOL
+        k.GetModuleHandleW.argtypes, k.GetModuleHandleW.restype = [wt.LPCWSTR], wt.HMODULE
+
+        self._proc = WNDPROC(lambda h, m, w, l: u.DefWindowProcW(h, m, w, l))     # Referenz behalten!
+        hinst = k.GetModuleHandleW(None)
+        wc = WNDCLASSW()
+        wc.lpfnWndProc, wc.hInstance, wc.lpszClassName = self._proc, hinst, self.CLASS_NAME
+        if not u.RegisterClassW(ctypes.byref(wc)) and ctypes.get_last_error() != 1410:     # 1410 = schon registriert
+            raise OSError("RegisterClassW fehlgeschlagen")
+        # LAYERED | TRANSPARENT | TOPMOST | TOOLWINDOW | NOACTIVATE ; WS_POPUP
+        ex = 0x00080000 | 0x00000020 | 0x00000008 | 0x00000080 | 0x08000000
+        self.hwnd = u.CreateWindowExW(ex, self.CLASS_NAME, "Chess AI Overlay", 0x80000000, 0, 0, 1, 1,
+                                      None, None, hinst, None)
+        if not self.hwnd:
+            raise OSError("CreateWindowExW fehlgeschlagen")
+        # aus Bildschirmaufnahmen ausnehmen (Windows 10 ab 2004): die Erkennung sieht den Pfeil nicht
+        self.excluded = bool(u.SetWindowDisplayAffinity(self.hwnd, 0x11))
+        self.shown = False
+
+    def update(self, bgra, x, y):
+        """bgra: (h, w, 4) uint8, vormultipliziert. Gibt True bei Erfolg zurück."""
+        wt, u, g = self.wt, self.u, self.g
+        h, w = bgra.shape[:2]
+        bgra = np.ascontiguousarray(bgra)
+        hdc_screen = u.GetDC(None)
+        hdc_mem = g.CreateCompatibleDC(hdc_screen)
+        hbm = None
+        ok = False
+        try:
+            bmi = self.BITMAPINFO()
+            bmi.bmiHeader.biSize = ctypes.sizeof(bmi.bmiHeader)
+            bmi.bmiHeader.biWidth, bmi.bmiHeader.biHeight = w, -h
+            bmi.bmiHeader.biPlanes, bmi.bmiHeader.biBitCount, bmi.bmiHeader.biCompression = 1, 32, 0
+            bits = ctypes.c_void_p()
+            hbm = g.CreateDIBSection(hdc_screen, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
+            if not hbm or not bits.value:
+                return False
+            ctypes.memmove(bits.value, bgra.ctypes.data, w * h * 4)
+            old = g.SelectObject(hdc_mem, hbm)
+            if not self.shown:
+                u.ShowWindow(self.hwnd, 4)                       # SW_SHOWNOACTIVATE
+                self.shown = True
+            dst, size, src = wt.POINT(int(x), int(y)), wt.SIZE(w, h), wt.POINT(0, 0)
+            blend = self.BLENDFUNCTION(0, 0, 255, 1)             # AC_SRC_OVER, 255, AC_SRC_ALPHA
+            ok = bool(u.UpdateLayeredWindow(self.hwnd, hdc_screen, ctypes.byref(dst), ctypes.byref(size), hdc_mem,
+                                            ctypes.byref(src), 0, ctypes.byref(blend), 2))   # ULW_ALPHA
+            g.SelectObject(hdc_mem, old)
+            # HWND_TOPMOST, nicht aktivieren, nicht bewegen/skalieren
+            u.SetWindowPos(self.hwnd, wt.HWND(-1), 0, 0, 0, 0, 0x0001 | 0x0002 | 0x0010 | 0x0040)
+        finally:
+            if hbm:
+                g.DeleteObject(hbm)
+            g.DeleteDC(hdc_mem)
+            u.ReleaseDC(None, hdc_screen)
+        return ok
+
+    def hide(self):
+        if self.shown:
+            self.u.ShowWindow(self.hwnd, 0)
+            self.shown = False
+
+    def destroy(self):
+        try:
+            self.u.DestroyWindow(self.hwnd)
+        except Exception:
+            pass
+
+
 class BoardOverlay:
-    """Transparenter, klick-durchlässiger Pfeil-Overlay direkt über dem Brett (Windows)."""
+    """Pfeil-Overlay über dem Brett. Windows: natives Fenster mit Kantenglättung; sonst einfacher Tk-Fallback."""
     KEY = "#010203"
 
     def __init__(self, root):
-        self.root, self.win, self.cv = root, None, None
-        self.excluded = False       # Fenster ist von Bildschirmaufnahmen ausgenommen
+        self.root = root
+        self.mode = None            # "native" | "tk"
+        self.native = None
+        self.win = self.cv = None
+        self.excluded = False       # von Bildschirmaufnahmen ausgenommen
         self.visible = False
         self._suspended = False
         self._key = None
+        self._last_args = None
+        self._prep = None
 
     @staticmethod
     def supported():
         return sys.platform == "win32" or bool(os.environ.get("CHESS_OVERLAY_FORCE"))
 
-    def _create(self):
+    # ---------------------------------------------------------------- Rendering (PIL, 3x Supersampling)
+    @staticmethod
+    def render(size, flipped, move, reply=None):
+        """Gibt ein vormultipliziertes BGRA-Array (size x size) zurück."""
+        SS = 3
+        sq = size / 8.0
+        S = sq * SS
+        W = int(size) * SS
+
+        def ctr(s):
+            r, c = sq_to_img(s, flipped)
+            return (c + 0.5) * S, (r + 0.5) * S
+
+        pts = [ctr(move.from_square), ctr(move.to_square)]
+        if reply is not None:
+            pts += [ctr(reply.from_square), ctr(reply.to_square)]
+        pad = S * 0.8
+        x0 = max(0, int((min(p[0] for p in pts) - pad) // SS) * SS)
+        y0 = max(0, int((min(p[1] for p in pts) - pad) // SS) * SS)
+        x1 = min(W, int(-(-(max(p[0] for p in pts) + pad) // SS)) * SS)
+        y1 = min(W, int(-(-(max(p[1] for p in pts) + pad) // SS)) * SS)
+        rw, rh = x1 - x0, y1 - y0
+        layer = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+
+        def sh(p):
+            return p[0] - x0, p[1] - y0
+
+        def arrow(a, b, shaft_hw, head_hw, head_len, fill, outline, ow):
+            (ax, ay), (bx, by) = sh(ctr(a)), sh(ctr(b))
+            L = math.hypot(bx - ax, by - ay) or 1.0
+            ux, uy = (bx - ax) / L, (by - ay) / L
+            nx, ny = -uy, ux
+            sx, sy = ax + ux * S * 0.20, ay + uy * S * 0.20
+            tx, ty = bx - ux * S * 0.05, by - uy * S * 0.05
+            hl = min(head_len, 0.7 * math.hypot(tx - sx, ty - sy))
+            mx, my = tx - ux * hl, ty - uy * hl
+            poly = [(sx + nx * shaft_hw, sy + ny * shaft_hw), (mx + nx * shaft_hw, my + ny * shaft_hw),
+                    (mx + nx * head_hw, my + ny * head_hw), (tx, ty),
+                    (mx - nx * head_hw, my - ny * head_hw), (mx - nx * shaft_hw, my - ny * shaft_hw),
+                    (sx - nx * shaft_hw, sy - ny * shaft_hw)]
+            out = []
+            for col, grow in ((outline, ow), (fill, 0)):
+                m = Image.new("L", (rw, rh), 0)
+                d = ImageDraw.Draw(m)
+                d.polygon(poly, fill=255)
+                d.ellipse([sx - shaft_hw, sy - shaft_hw, sx + shaft_hw, sy + shaft_hw], fill=255)
+                if grow:
+                    d.line(poly + [poly[0]], fill=255, width=int(2 * grow), joint="curve")
+                    d.ellipse([sx - shaft_hw - grow, sy - shaft_hw - grow, sx + shaft_hw + grow, sy + shaft_hw + grow], fill=255)
+                    for px, py in poly:
+                        d.ellipse([px - grow, py - grow, px + grow, py + grow], fill=255)
+                lay = Image.new("RGBA", (rw, rh), (0, 0, 0, 0))
+                lay.paste(Image.new("RGBA", (rw, rh), col), (0, 0), m)
+                out.append(lay)
+            return Image.alpha_composite(out[0], out[1])
+
+        # Felder markieren
+        dr = ImageDraw.Draw(layer)
+        for s, alpha, border in ((move.from_square, 70, False), (move.to_square, 105, True)):
+            r, c = sq_to_img(s, flipped)
+            box = [c * S - x0, r * S - y0, (c + 1) * S - x0 - 1, (r + 1) * S - y0 - 1]
+            dr.rectangle(box, fill=(46, 204, 113, alpha))
+            if border:
+                dr.rectangle(box, outline=(30, 190, 95, 235), width=max(2, int(S * 0.045)))
+        if reply is not None:
+            layer = Image.alpha_composite(layer, arrow(reply.from_square, reply.to_square, S * 0.050, S * 0.150, S * 0.26,
+                                                       (255, 160, 30, 225), (84, 46, 0, 225), S * 0.016))
+        layer = Image.alpha_composite(layer, arrow(move.from_square, move.to_square, S * 0.085, S * 0.215, S * 0.36,
+                                                   (36, 218, 102, 238), (5, 66, 28, 240), S * 0.022))
+        a = np.asarray(layer, dtype=np.float32)
+        a[..., :3] *= a[..., 3:4] / 255.0                                   # vormultiplizieren
+        small = a.reshape(rh // SS, SS, rw // SS, SS, 4).mean(axis=(1, 3))   # Box-Filter = Antialiasing
+        out = np.zeros((int(size), int(size), 4), np.uint8)
+        px0, py0 = x0 // SS, y0 // SS
+        bgra = np.empty(small.shape, np.uint8)
+        bgra[..., 0], bgra[..., 1], bgra[..., 2], bgra[..., 3] = (np.clip(small[..., 2] + 0.5, 0, 255), np.clip(small[..., 1] + 0.5, 0, 255),
+                                                                  np.clip(small[..., 0] + 0.5, 0, 255), np.clip(small[..., 3] + 0.5, 0, 255))
+        out[py0: py0 + small.shape[0], px0: px0 + small.shape[1]] = bgra
+        return out
+
+    def prepare(self, size, flipped, move, reply):
+        """Pfeil schon im Analyse-Thread rendern, damit die Oberfläche nie stockt."""
+        if sys.platform != "win32":
+            return
+        try:
+            key = (int(size), flipped, move.uci(), reply.uci() if reply else None)
+            self._prep = (key, self.render(int(size), flipped, move, reply))
+        except Exception:
+            self._prep = None
+
+    # ---------------------------------------------------------------- Anzeige
+    def _init_mode(self):
+        if sys.platform == "win32":
+            try:
+                self.native = _Win32Layer()
+                self.excluded = self.native.excluded
+                self.mode = "native"
+                return
+            except Exception:
+                traceback.print_exc()
+                self.native = None
+        self.mode = "tk"
+
+    def _tk_create(self):
         win = tk.Toplevel(self.root)
         win.withdraw()
         win.overrideredirect(True)
@@ -897,115 +1257,140 @@ class BoardOverlay:
         self.cv = tk.Canvas(win, bg=self.KEY, highlightthickness=0, bd=0)
         self.cv.pack(fill="both", expand=True)
         self.win = win
-
-    def _native(self):
-        if sys.platform != "win32":
-            return
-        try:
-            from ctypes import wintypes
-            u = ctypes.windll.user32
-            u.GetAncestor.argtypes, u.GetAncestor.restype = [wintypes.HWND, ctypes.c_uint], wintypes.HWND
-            u.GetWindowLongW.argtypes, u.GetWindowLongW.restype = [wintypes.HWND, ctypes.c_int], ctypes.c_long
-            u.SetWindowLongW.argtypes, u.SetWindowLongW.restype = [wintypes.HWND, ctypes.c_int, ctypes.c_long], ctypes.c_long
-            u.SetWindowDisplayAffinity.argtypes, u.SetWindowDisplayAffinity.restype = [wintypes.HWND, wintypes.DWORD], wintypes.BOOL
-            u.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_uint]
-            hwnd = u.GetAncestor(self.win.winfo_id(), 2) or self.win.winfo_id()
-            ex = u.GetWindowLongW(hwnd, -20)
-            # LAYERED | TRANSPARENT (klick-durchlässig) | TOOLWINDOW (nicht in Taskleiste) | NOACTIVATE
-            u.SetWindowLongW(hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000)
-            u.SetWindowPos(hwnd, None, 0, 0, 0, 0, 0x0037)
-            # aus Screenshots/Bildschirmaufnahmen ausnehmen (Windows 10 ab 2004) -> Erkennung sieht den Pfeil nicht
-            self.excluded = bool(u.SetWindowDisplayAffinity(hwnd, 0x11))
-        except Exception:
-            traceback.print_exc()
+        if sys.platform == "win32":
+            try:
+                from ctypes import wintypes as wt
+                u = ctypes.windll.user32
+                u.GetAncestor.argtypes, u.GetAncestor.restype = [wt.HWND, ctypes.c_uint], wt.HWND
+                u.GetWindowLongW.argtypes, u.GetWindowLongW.restype = [wt.HWND, ctypes.c_int], ctypes.c_long
+                u.SetWindowLongW.argtypes, u.SetWindowLongW.restype = [wt.HWND, ctypes.c_int, ctypes.c_long], ctypes.c_long
+                u.SetWindowDisplayAffinity.argtypes, u.SetWindowDisplayAffinity.restype = [wt.HWND, wt.DWORD], wt.BOOL
+                win.deiconify()
+                win.update_idletasks()
+                hwnd = u.GetAncestor(win.winfo_id(), 2) or win.winfo_id()
+                ex = u.GetWindowLongW(hwnd, -20)
+                u.SetWindowLongW(hwnd, -20, ex | 0x00080000 | 0x00000020 | 0x00000080 | 0x08000000)
+                self.excluded = bool(u.SetWindowDisplayAffinity(hwnd, 0x11))
+            except Exception:
+                traceback.print_exc()
 
     def show(self, rect, flipped, move, reply=None):
         key = (rect, flipped, move.uci(), reply.uci() if reply else None)
-        if self.win is None:
-            self._create()
-            first = True
-        else:
-            first = False
-        if self.visible and key == self._key and not first:
+        self._last_args = (rect, flipped, move, reply)
+        if self.visible and key == self._key:
             return
+        if self.mode is None:
+            self._init_mode()
         x, y, w, h = rect
+        if self.mode == "native":
+            try:
+                pk = (int(w), flipped, move.uci(), reply.uci() if reply else None)
+                prep = self._prep
+                img = prep[1] if prep and prep[0] == pk else self.render(w, flipped, move, reply)
+                ok = self.native.update(img, x, y)
+            except Exception:
+                traceback.print_exc()
+                ok = False
+            if not ok:                                   # Fallback auf Tk
+                self.native.destroy()
+                self.native, self.mode = None, "tk"
+            else:
+                self.visible, self._suspended, self._key = True, False, key
+                return
+        if self.win is None:
+            self._tk_create()
         self.win.geometry(f"{w}x{h}+{x}+{y}")
-        if first or not self.visible:
-            self.win.deiconify()
-            self.win.update_idletasks()
-            if first:
-                self._native()
-        self.visible, self._suspended = True, False
-        self._draw(w, flipped, move, reply)
-        self._key = key
+        self.win.deiconify()
+        self.visible, self._suspended, self._key = True, False, key
+        self._tk_draw(w, flipped, move, reply)
         try:
             self.win.attributes("-topmost", True)
             self.win.lift()
         except tk.TclError:
             pass
 
-    def _draw(self, size, flipped, move, reply):
+    def _tk_draw(self, size, flipped, move, reply):
         cv, sq = self.cv, size / 8.0
         cv.delete("all")
 
-        def cell(s):
-            r, c = sq_to_img(s, flipped)
-            return c, r
-
         def center(s):
-            c, r = cell(s)
+            r, c = sq_to_img(s, flipped)
             return (c + 0.5) * sq, (r + 0.5) * sq
 
-        def arrow(a, b, color, width, outline, dash=None):
+        def arrow(a, b, color, width, outline):
             x1, y1 = center(a)
             x2, y2 = center(b)
             L = math.hypot(x2 - x1, y2 - y1) or 1.0
             ux, uy = (x2 - x1) / L, (y2 - y1) / L
-            sx, sy = x1 + ux * sq * 0.30, y1 + uy * sq * 0.30
-            ex, ey = x2 - ux * sq * 0.10, y2 - uy * sq * 0.10
-            for col, wd, grow in ((outline, width + sq * 0.07, sq * 0.04), (color, width, 0)):
+            sx, sy, ex, ey = x1 + ux * sq * 0.25, y1 + uy * sq * 0.25, x2 - ux * sq * 0.08, y2 - uy * sq * 0.08
+            for col, wd, g in ((outline, width + sq * 0.07, sq * 0.04), (color, width, 0)):
                 cv.create_line(sx, sy, ex, ey, fill=col, width=wd, arrow=tk.LAST, capstyle=tk.ROUND,
-                               arrowshape=(sq * 0.34 + grow, sq * 0.40 + grow, sq * 0.19 + grow),
-                               dash=dash if col == color else None)
+                               arrowshape=(sq * 0.34 + g, sq * 0.40 + g, sq * 0.19 + g))
 
-        for s, wd in ((move.from_square, 3), (move.to_square, 5)):
-            c, r = cell(s)
-            cv.create_rectangle(c * sq + 3, r * sq + 3, (c + 1) * sq - 3, (r + 1) * sq - 3, outline="#06210f", width=wd + 3)
-            cv.create_rectangle(c * sq + 3, r * sq + 3, (c + 1) * sq - 3, (r + 1) * sq - 3, outline="#1ed760", width=wd)
+        for s in (move.from_square, move.to_square):
+            r, c = sq_to_img(s, flipped)
+            cv.create_rectangle(c * sq + 3, r * sq + 3, (c + 1) * sq - 3, (r + 1) * sq - 3, outline="#1ed760", width=4)
         if reply is not None:
-            arrow(reply.from_square, reply.to_square, "#ff9f1a", sq * 0.09, "#3a2200", dash=(10, 6))
+            arrow(reply.from_square, reply.to_square, "#ff9f1a", sq * 0.09, "#3a2200")
         arrow(move.from_square, move.to_square, "#1ed760", sq * 0.17, "#06210f")
 
     def hide(self):
-        if self.win is not None and self.visible:
-            self.win.withdraw()
+        if self.visible:
+            if self.mode == "native" and self.native:
+                self.native.hide()
+            elif self.win is not None:
+                self.win.withdraw()
         self.visible = self._suspended = False
         self._key = None
 
     def hide_temp(self):
-        if self.win is not None and self.visible and not self._suspended:
-            self.win.withdraw()
+        if self.visible and not self._suspended:
+            if self.mode == "native" and self.native:
+                self.native.hide()
+            elif self.win is not None:
+                self.win.withdraw()
             self._suspended = True
 
     def show_temp(self):
-        if self.win is not None and self.visible and self._suspended:
-            self.win.deiconify()
+        if self.visible and self._suspended and self._last_args:
             self._suspended = False
+            self._key, self.visible = None, False        # erzwingt Neuzeichnen
+            self.show(*self._last_args)
 
     def destroy(self):
         try:
-            if self.win is not None:
-                self.win.destroy()
+            self.u.DestroyWindow(self.hwnd)
         except Exception:
             pass
 
 
 # ====================================================================== Anwendung
+SPEEDS = {"Maximal": 0.02, "Schnell": 0.04, "Normal": 0.1, "Sparsam": 0.4}
+
+
+class Chip(tk.Frame):
+    """Kleiner Status-Chip: farbiger Punkt + Text."""
+    def __init__(self, master):
+        super().__init__(master, bg=PANEL2, highlightbackground=BORDER, highlightthickness=1)
+        self.dot = tk.Canvas(self, width=10, height=10, bg=PANEL2, highlightthickness=0, bd=0)
+        self.dot.pack(side="left", padx=(8, 5), pady=6)
+        self._id = self.dot.create_oval(1, 1, 9, 9, fill=MUTED, outline="")
+        self.lbl = tk.Label(self, text="", bg=PANEL2, fg=FG, font=(FONT, 9))
+        self.lbl.pack(side="left", padx=(0, 9))
+        self._state = None
+
+    def set(self, text, color):
+        if self._state == (text, color):
+            return
+        self._state = (text, color)
+        self.lbl.configure(text=text)
+        self.dot.itemconfigure(self._id, fill=color)
+
+
 class Analyzer:
     def __init__(self, root):
         self.root = root
         root.title("Chess AI Analyzer")
-
         self.running = False
         self.engine = None
         self.board_rect = None
@@ -1019,16 +1404,29 @@ class Analyzer:
         self._tls = threading.local()
         self.need_analysis = True
         self.analyzed_key = None
-        self._clear_best()
+        self._best = None                        # (Zug, erwartete Antwort) - immer atomar gesetzt
         self.consecutive_errors = 0
         self._engine_cfg_key = None
-        self.last_reply_move = None
         self.overlay = BoardOverlay(root)
+        self._an_gen = 0
+        self._an_key_running = None
+        self._cur_an = None
+        self._an_cache = {}
+        self._an_block_until = 0.0
+        self._last_thumb = None
+        self._last_obs = None
+        self._lost_count = 0
+        self._auto_last = 0.0
+        self._auto_busy = False
+        self._last_say = None
+        self._last_turn_txt = None
+        self._last_chip_t = 0.0
+        self._win_rect = (0, 0, 0, 0)
 
         self.engine_path = tk.StringVar()
         self.orientation_mode = tk.StringVar(value="auto")
-        self.detected_side = tk.StringVar(value="unbekannt")
-        self.status = StatusVar("Brettbereich auswählen und im Startbild '2. Aktuelles Brett als Muster lernen' klicken.")
+        self.detected_side = tk.StringVar(value="")
+        self.status = StatusVar("Bereit. Klicke auf ⚡ Auto-Einrichtung oder einfach auf Start.")
         self.eval_text = tk.StringVar(value="")
         self.eval_val = tk.StringVar(value="—")
         self.best_text = tk.StringVar(value="")
@@ -1037,14 +1435,16 @@ class Analyzer:
         self.engine_disp = tk.StringVar(value="nicht ausgewählt")
         self.overlay_on = tk.BooleanVar(value=False)
         self.show_reply = tk.BooleanVar(value=True)
+        self.auto_mode = tk.BooleanVar(value=True)
         self.turn_text = tk.StringVar(value="")
         self.fen = tk.StringVar(value="—")
         self.elo_mode = tk.StringVar(value="1500 (Mittel)")
-        self.interval = tk.DoubleVar(value=1.0)
+        self.speed_mode = tk.StringVar(value="Schnell")
         self.wait_opponent_move = tk.BooleanVar(value=True)
         self.monitor_idx = tk.IntVar(value=1)
 
         self._load_config()
+        self._find_stockfish()
         self._ui()
         root.update_idletasks()
         w, h = max(1100, root.winfo_reqwidth()), root.winfo_reqheight()
@@ -1052,11 +1452,8 @@ class Analyzer:
         root.minsize(w, h)
         self._snapshot_settings()
         self._draw_board(None, False, None)
-        if not self.vision.ready:
-            self.status.set("Bitte Brettbereich wählen und im Startbild '2. Aktuelles Brett als Muster lernen' klicken.")
-        elif self.board_rect:
-            self.status.set("Muster geladen. Brett ist vermutlich noch in Grundstellung? Sonst 'START' – die Stellung wird dann neu eingelesen.")
-            self.session.reset()
+        if self.vision.ready and self.board_rect:
+            self.status.set("Muster geladen. Start drücken – die Stellung wird automatisch eingelesen.")
         self._sync_run_button()
         self._poll_ui()
 
@@ -1125,7 +1522,7 @@ class Analyzer:
         self.run_btn = FlatButton(top, "▶  Start", self._toggle_run, kind="primary", height=40, minwidth=130, size=11)
         self.run_btn.pack(side="right")
 
-        # ---- Statusleiste (unten, vor dem Inhalt packen, damit sie immer sichtbar bleibt)
+        # ---- Statusleiste
         bottom = tk.Frame(outer, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
         bottom.pack(side="bottom", fill="x", pady=(12, 0))
         self.dot = tk.Canvas(bottom, width=14, height=14, bg=PANEL, highlightthickness=0, bd=0)
@@ -1135,11 +1532,12 @@ class Analyzer:
         self.status_lbl.pack(side="left", fill="x", expand=True, pady=8)
         bottom.bind("<Configure>", lambda e: self.status_lbl.configure(wraplength=max(300, e.width - 60)))
         self.status._cb = self._render_status
+        self._render_status(self.status.get())
 
         body = tk.Frame(outer, bg=BG)
         body.pack(fill="both", expand=True, pady=(14, 0))
 
-        # ---- Links: Brett
+        # ---- Links: Brett + Zugliste
         left_card, left = self._card(body)
         left_card.pack(side="left", anchor="n")
         row = tk.Frame(left, bg=PANEL)
@@ -1156,6 +1554,11 @@ class Analyzer:
         info.pack(fill="x", pady=(10, 0))
         tk.Label(info, textvariable=self.turn_text, bg=PANEL, fg=FG, font=(FONT, 10, "bold")).pack(side="left")
         tk.Label(info, textvariable=self.detected_side, bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="right")
+        tk.Label(left, text="ZÜGE", bg=PANEL, fg=MUTED, font=(FONT, 8, "bold")).pack(anchor="w", pady=(10, 4))
+        self.moves_box = tk.Text(left, height=5, width=1, wrap="word", bg=PANEL2, fg="#c9d1d9", relief="flat", bd=0,
+                                 font=(MONO, 10), highlightthickness=1, highlightbackground=BORDER, padx=8, pady=6,
+                                 state="disabled", cursor="arrow")
+        self.moves_box.pack(fill="x")
 
         # ---- Rechts
         right = tk.Frame(body, bg=BG)
@@ -1179,14 +1582,19 @@ class Analyzer:
 
         c2, f2 = self._card(right, "EINRICHTUNG")
         c2.pack(fill="x", pady=(12, 0))
-        r = tk.Frame(f2, bg=PANEL)
-        r.pack(fill="x")
-        FlatButton(r, "①  Brett wählen", self.select_board).pack(side="left")
-        FlatButton(r, "②  Muster lernen", self.learn_current_board).pack(side="left", padx=8)
-        r2 = tk.Frame(f2, bg=PANEL)
-        r2.pack(fill="x", pady=(10, 0))
-        FlatButton(r2, "③  Stockfish wählen", self.choose_engine).pack(side="left")
-        tk.Label(r2, textvariable=self.engine_disp, bg=PANEL, fg=MUTED, font=(FONT, 9), anchor="w").pack(side="left", padx=10)
+        FlatButton(f2, "⚡  Auto-Einrichtung  (Brett suchen & Figuren lernen)", self.auto_setup_click,
+                   kind="primary", height=40, size=10).pack(fill="x")
+        chips = tk.Frame(f2, bg=PANEL)
+        chips.pack(fill="x", pady=(10, 0))
+        self.chip_board, self.chip_pat, self.chip_eng = Chip(chips), Chip(chips), Chip(chips)
+        for c in (self.chip_board, self.chip_pat, self.chip_eng):
+            c.pack(side="left", padx=(0, 8))
+        man = tk.Frame(f2, bg=PANEL)
+        man.pack(fill="x", pady=(10, 0))
+        tk.Label(man, text="Manuell:", bg=PANEL, fg=MUTED, font=(FONT, 9)).pack(side="left", padx=(0, 8))
+        FlatButton(man, "Brett wählen", self.select_board, kind="ghost", height=30, padx=12, size=9).pack(side="left")
+        FlatButton(man, "Muster lernen", self.learn_current_board, kind="ghost", height=30, padx=12, size=9).pack(side="left", padx=6)
+        FlatButton(man, "Stockfish …", self.choose_engine, kind="ghost", height=30, padx=12, size=9).pack(side="left")
 
         c3, f3 = self._card(right, "EINSTELLUNGEN")
         c3.pack(fill="x", pady=(12, 0))
@@ -1197,9 +1605,10 @@ class Analyzer:
         elo_cb = ttk.Combobox(g, textvariable=self.elo_mode, values=ELO_PRESETS, state="readonly", width=28, style="Dark.TCombobox")
         elo_cb.grid(row=0, column=1, columnspan=3, sticky="ew", padx=(10, 0), pady=3)
         elo_cb.bind("<<ComboboxSelected>>", lambda e: self._on_elo_change())
-        tk.Label(g, text="Intervall (s)", bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(row=1, column=0, sticky="w", pady=3)
-        ttk.Spinbox(g, from_=0.5, to=10, increment=0.5, width=6, textvariable=self.interval, command=self._save,
-                    style="Dark.TSpinbox").grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
+        tk.Label(g, text="Scan-Tempo", bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(row=1, column=0, sticky="w", pady=3)
+        sp = ttk.Combobox(g, textvariable=self.speed_mode, values=list(SPEEDS), state="readonly", width=10, style="Dark.TCombobox")
+        sp.grid(row=1, column=1, sticky="w", padx=(10, 0), pady=3)
+        sp.bind("<<ComboboxSelected>>", lambda e: self._save())
         tk.Label(g, text="Monitor", bg=PANEL, fg=MUTED, font=(FONT, 9)).grid(row=1, column=2, sticky="e", padx=(12, 0))
         ttk.Spinbox(g, from_=1, to=8, width=4, textvariable=self.monitor_idx, command=self._save,
                     style="Dark.TSpinbox").grid(row=1, column=3, sticky="e", padx=(8, 0), pady=3)
@@ -1209,9 +1618,10 @@ class Analyzer:
         ob.grid(row=2, column=1, sticky="w", padx=(10, 0), pady=3)
         ob.bind("<<ComboboxSelected>>", lambda e: self._save())
         tk.Frame(f3, bg=BORDER, height=1).pack(fill="x", pady=10)
+        ToggleRow(f3, "Brett automatisch suchen & Figuren lernen", self.auto_mode, self._save).pack(anchor="w", pady=3)
         ToggleRow(f3, "Nur analysieren, wenn ich am Zug bin", self.wait_opponent_move, self._on_wait_change).pack(anchor="w", pady=3)
         ToggleRow(f3, "Overlay mit Pfeil auf dem Brett   (F2)", self.overlay_on, self._on_overlay_toggle).pack(anchor="w", pady=3)
-        ToggleRow(f3, "Erwartete Antwort des Gegners als zweiten Pfeil", self.show_reply, self._on_overlay_toggle).pack(anchor="w", pady=3)
+        ToggleRow(f3, "Erwartete Antwort des Gegners als zweiten Pfeil", self.show_reply, self._on_reply_toggle).pack(anchor="w", pady=3)
 
         r3 = tk.Frame(right, bg=BG)
         r3.pack(fill="x", pady=(12, 0))
@@ -1221,7 +1631,41 @@ class Analyzer:
 
         self.engine_path.trace_add("write", lambda *a: self._update_engine_disp())
         self._update_engine_disp()
+        self._update_chips()
+        self._update_moves(None)
         self.root.bind("<F2>", lambda e: (self.overlay_on.set(not self.overlay_on.get()), self._on_overlay_toggle()))
+
+    def _update_chips(self):
+        if self.board_rect:
+            n = min(self.board_rect[2], self.board_rect[3])
+            self.chip_board.set(f"Brett · Monitor {self.settings.get('monitor', 1)} · {n} px", ACCENT)
+        else:
+            self.chip_board.set("Brett · nicht gefunden", WARN)
+        self.chip_pat.set("Muster · gelernt" if self.vision.ready else "Muster · fehlt", ACCENT if self.vision.ready else WARN)
+        p = self.engine_path.get().strip()
+        ok = bool(p) and os.path.isfile(p)
+        self.chip_eng.set("Stockfish · bereit" if ok else "Stockfish · fehlt", ACCENT if ok else DANGER)
+
+    def _update_moves(self, board):
+        txt = ""
+        if board is not None and board.move_stack:
+            try:
+                txt = board.root().variation_san(board.move_stack)
+            except Exception:
+                txt = ""
+        if txt == getattr(self, "_moves_txt", None):
+            return
+        self._moves_txt = txt
+        self.moves_box.configure(state="normal")
+        self.moves_box.delete("1.0", "end")
+        self.moves_box.insert("1.0", txt or "Noch keine Züge")
+        self.moves_box.configure(state="disabled")
+        self.moves_box.see("end")
+
+    def _on_reply_toggle(self):
+        self._save()
+        self.need_analysis = True
+        self._an_cache = {}
 
     def _update_engine_disp(self):
         p = self.engine_path.get().strip()
@@ -1264,31 +1708,43 @@ class Analyzer:
 
     def _refresh_overlay(self):
         ov = self.overlay
-        want = (bool(self.overlay_on.get()) and self.board_rect and self.last_best_move is not None
+        best = self._best
+        want = (bool(self.overlay_on.get()) and self.board_rect and best is not None
                 and self.session.tracker.synced)
         if not want:
             if ov.visible:
                 ov.hide()
             return
         try:
-            mons = self._sct().monitors
-            mon = mons[min(max(1, int(self.settings.get("monitor", 1))), len(mons) - 1)]
+            mon, _, _ = self._monitor_info()
             x, y, w, h = self.board_rect
             n = min(w, h)
-            reply = self.last_reply_move if self.show_reply.get() else None
-            ov.show((mon["left"] + x, mon["top"] + y, n, n), self.session.tracker.flipped, self.last_best_move, reply)
+            reply = best[1] if self.show_reply.get() else None
+            ov.show((int(mon["left"] + x), int(mon["top"] + y), n, n), self.session.tracker.flipped, best[0], reply)
         except Exception:
             traceback.print_exc()
 
+    @property
+    def last_best_move(self):
+        b = self._best
+        return b[0] if b else None
+
+    @property
+    def last_reply_move(self):
+        b = self._best
+        return b[1] if b else None
+
     def _clear_best(self):
-        self.last_best_move = None
-        self.last_reply_move = None
+        self._best = None
 
     # ------------------------------------------------------------------ Thread-sichere UI-Hilfen
     def ui(self, fn):
         self.ui_q.put(fn)
 
     def say(self, text):
+        if text == self._last_say:
+            return
+        self._last_say = text
         self.ui(lambda t=text: self.status.set(t))
 
     def _poll_ui(self):
@@ -1302,20 +1758,27 @@ class Analyzer:
         except queue.Empty:
             pass
         self._snapshot_settings()
+        self._win_rect = (self.root.winfo_rootx(), self.root.winfo_rooty(), self.root.winfo_width(), self.root.winfo_height())
         self._refresh_overlay()
-        self.root.after(80, self._poll_ui)
+        now = time.time()
+        if now - self._last_chip_t > 0.4:
+            self._last_chip_t = now
+            self._update_chips()
+        self.root.after(50, self._poll_ui)
 
     def _snapshot_settings(self):
         s = dict(self.settings) if self.settings else dict(
-            interval=1.0, orientation="auto", elo="1500 (Mittel)", wait=True, engine_path="", monitor=1)
-        for key, var, conv in (("interval", self.interval, float), ("orientation", self.orientation_mode, str),
+            speed="Schnell", orientation="auto", elo="1500 (Mittel)", wait=True, engine_path="", monitor=1,
+            reply=True, auto=True)
+        for key, var, conv in (("speed", self.speed_mode, str), ("orientation", self.orientation_mode, str),
                                ("elo", self.elo_mode, str), ("wait", self.wait_opponent_move, bool),
-                               ("engine_path", self.engine_path, str), ("monitor", self.monitor_idx, int)):
+                               ("engine_path", self.engine_path, str), ("monitor", self.monitor_idx, int),
+                               ("reply", self.show_reply, bool), ("auto", self.auto_mode, bool),
+                               ("overlay", self.overlay_on, bool)):
             try:
                 s[key] = conv(var.get())
             except Exception:
                 pass
-        s["interval"] = max(0.4, s["interval"])
         s["monitor"] = max(1, s["monitor"])
         self.settings = s
 
@@ -1341,19 +1804,21 @@ class Analyzer:
                 if d.get("elo_mode") in ELO_PRESETS:
                     self.elo_mode.set(d["elo_mode"])
                 self.wait_opponent_move.set(bool(d.get("wait_opponent_move", True)))
-                self.interval.set(float(d.get("interval", 1.0)))
+                if d.get("speed") in SPEEDS:
+                    self.speed_mode.set(d["speed"])
                 if d.get("orientation_mode") in ("auto", "white", "black"):
                     self.orientation_mode.set(d["orientation_mode"])
                 self.monitor_idx.set(int(d.get("monitor", 1)))
                 self.overlay_on.set(bool(d.get("overlay_on", False)))
                 self.show_reply.set(bool(d.get("show_reply", True)))
+                self.auto_mode.set(bool(d.get("auto_mode", True)))
             except Exception:
                 traceback.print_exc()
         if os.path.exists(TEMPLATES):
             try:
                 with np.load(TEMPLATES, allow_pickle=False) as z:
                     self.vision.from_arrays({k: z[k] for k in z.files})
-                    self.detected_side.set("Schwarz unten" if self.vision.flipped_learned else "Weiß unten")
+                    self.detected_side.set("Du spielst Schwarz (oben: Weiß)" if self.vision.flipped_learned else "Du spielst Weiß")
             except Exception:
                 traceback.print_exc()
                 self.vision = BoardVision()
@@ -1365,11 +1830,12 @@ class Analyzer:
             "engine_path": self.engine_path.get(),
             "elo_mode": self.elo_mode.get(),
             "wait_opponent_move": bool(self.wait_opponent_move.get()),
-            "interval": self._safe_get(self.interval, 1.0),
+            "speed": self.speed_mode.get(),
             "orientation_mode": self.orientation_mode.get(),
             "monitor": self._safe_get(self.monitor_idx, 1),
             "overlay_on": bool(self.overlay_on.get()),
             "show_reply": bool(self.show_reply.get()),
+            "auto_mode": bool(self.auto_mode.get()),
         }
         try:
             with open(CONFIG, "w", encoding="utf-8") as f:
@@ -1390,6 +1856,23 @@ class Analyzer:
         except Exception:
             traceback.print_exc()
 
+    def _find_stockfish(self):
+        p = self.engine_path.get().strip()
+        if p and os.path.isfile(p):
+            return
+        try:
+            for root_dir, dirs, files in os.walk(APP_DIR):
+                if root_dir[len(APP_DIR):].count(os.sep) > 3:
+                    dirs[:] = []
+                    continue
+                for fn in files:
+                    low = fn.lower()
+                    if low.startswith("stockfish") and (low.endswith(".exe") or "." not in low):
+                        self.engine_path.set(os.path.join(root_dir, fn))
+                        return
+        except Exception:
+            pass
+
     def choose_engine(self):
         p = filedialog.askopenfilename(
             title="Stockfish auswählen",
@@ -1409,40 +1892,76 @@ class Analyzer:
             self._tls.sct = sct
         return sct
 
-    def _grab_screen(self):
+    def _monitor_info(self):
+        mons = self._sct().monitors
+        n = len(mons) - 1
+        idx = min(max(1, int(self.settings.get("monitor", 1))), max(1, n))
+        return mons[idx], idx, n
+
+    def _run_hidden(self, fn):
+        """Führt eine Aufnahme aus; blendet das Overlay nur dann kurz aus, wenn es nicht aufnahmefrei ist."""
         ov = self.overlay
         hide = ov.visible and not ov.excluded
+        if not hide:
+            return fn()
         on_main = threading.current_thread() is threading.main_thread()
-        if hide:                                   # Fallback: Overlay kurz ausblenden, damit es nicht mitgelesen wird
-            if on_main:
-                ov.hide_temp()
-                self.root.update_idletasks()
-            else:
-                ev = threading.Event()
-                self.ui(lambda: (ov.hide_temp(), ev.set()))
-                ev.wait(1.0)
-            time.sleep(0.06)
+        if on_main:
+            ov.hide_temp()
+            self.root.update_idletasks()
+        else:
+            ev = threading.Event()
+            self.ui(lambda: (ov.hide_temp(), ev.set()))
+            ev.wait(1.0)
+        time.sleep(0.05)
         try:
-            return self._grab_raw()
+            return fn()
         finally:
-            if hide:
-                if on_main:
-                    ov.show_temp()
-                else:
-                    self.ui(ov.show_temp)
+            if on_main:
+                ov.show_temp()
+            else:
+                self.ui(ov.show_temp)
 
-    def _grab_raw(self):
+    def _grab_screen(self):
+        return self._run_hidden(self._grab_full_raw)
+
+    def _grab_full_raw(self):
         for attempt in (0, 1):
             try:
                 sct = self._sct()
-                mons = sct.monitors
-                idx = min(max(1, int(self.settings.get("monitor", 1))), len(mons) - 1)
-                shot = np.array(sct.grab(mons[idx]))
-                return cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
+                mon, _, _ = self._monitor_info()
+                return cv2.cvtColor(np.array(sct.grab(mon)), cv2.COLOR_BGRA2BGR)
             except Exception:
                 self._tls.sct = None
                 if attempt:
                     raise
+
+    def _grab_board(self):
+        return self._run_hidden(self._grab_board_raw)
+
+    def _grab_board_raw(self):
+        """Nur den Brettbereich aufnehmen (viel schneller als der ganze Monitor)."""
+        if not self.board_rect:
+            raise RuntimeError("Brettbereich fehlt.")
+        x, y, w, h = self.board_rect
+        n = min(w, h)
+        shot = None
+        for attempt in (0, 1):
+            try:
+                sct = self._sct()
+                mon, _, _ = self._monitor_info()
+                if x < 0 or y < 0 or x + n > mon["width"] or y + n > mon["height"]:
+                    raise RuntimeError("Ausgewählter Brettbereich liegt außerhalb des Bildschirms (Monitor prüfen).")
+                box = {"left": int(mon["left"] + x), "top": int(mon["top"] + y), "width": int(n), "height": int(n)}
+                shot = np.array(sct.grab(box))
+                break
+            except RuntimeError:
+                raise
+            except Exception:
+                self._tls.sct = None
+                if attempt:
+                    raise
+        img = cv2.cvtColor(shot, cv2.COLOR_BGRA2BGR)
+        return cv2.resize(img, (BOARD_PX, BOARD_PX), interpolation=cv2.INTER_AREA)
 
     def _crop_normalize(self, screen):
         if not self.board_rect:
@@ -1457,7 +1976,7 @@ class Analyzer:
         return cv2.resize(crop, (BOARD_PX, BOARD_PX), interpolation=cv2.INTER_AREA)
 
     def capture(self):
-        return self._crop_normalize(self._grab_screen())
+        return self._grab_board()
 
     def select_board(self):
         self._snapshot_settings()
@@ -1534,6 +2053,7 @@ class Analyzer:
                 else:
                     msg = " (Raster nicht erkannt – Auswahl unverändert übernommen)"
                 self.board_rect = rect
+                self._last_obs = self._last_thumb = None
                 self.status.set(f"Brettbereich gespeichert: {rect[2]}×{rect[3]} px{msg}")
                 self._save()
                 self.session.reset()
@@ -1564,14 +2084,18 @@ class Analyzer:
             self._save()
 
     # ------------------------------------------------------------------ Lernen
-    def _after_learn(self, flipped, info, label):
+    def _after_learn(self, flipped, info, label, quiet=False):
         with self.state_lock:
             self.session.start_new(flipped)
+        self._last_obs = self._last_thumb = None
+        self._abort_analysis()
         self.need_analysis = True
         self.analyzed_key = None
+        self._an_cache = {}
         self._clear_best()
+        self._lost_count = 0
         side = "Schwarz unten" if flipped else "Weiß unten"
-        self.detected_side.set(side)
+        self.detected_side.set("Du spielst Schwarz (oben: Weiß)" if flipped else "Du spielst Weiß")
         changed = ""
         if self.orientation_mode.get() != "auto":
             self.orientation_mode.set("auto")
@@ -1581,6 +2105,8 @@ class Analyzer:
         self._show_tracker_board()
         ok_p, ok_e = info["pieces_ok"], info["empty_ok"]
         self.status.set(f"{label} gelernt ({side}). Selbsttest: Figuren {ok_p}/32, leere Felder {ok_e}/32.{changed}")
+        if quiet:
+            return
         if ok_p < 32 or ok_e < 32:
             messagebox.showwarning(
                 "Gelernt – mit Vorbehalt",
@@ -1604,9 +2130,137 @@ class Analyzer:
         self._after_learn(flipped, info, "Aktuelles Startbrett")
 
     # ------------------------------------------------------------------ Steuerung
+    def auto_setup(self):
+        """Brett auf den Monitoren suchen und – falls die Grundstellung sichtbar ist – Muster lernen."""
+        if self._auto_busy:
+            return "busy"
+        self._auto_busy = True
+        try:
+            sct = self._sct()
+            mons = sct.monitors
+            order = list(range(1, len(mons)))
+            cur = int(self.settings.get("monitor", 1))
+            if cur in order:
+                order.remove(cur)
+                order.insert(0, cur)
+            found = None
+            for idx in order:
+                full = self._run_hidden(lambda i=idx: cv2.cvtColor(np.array(sct.grab(mons[i])), cv2.COLOR_BGRA2BGR))
+                wx, wy, ww, wh = self._win_rect
+                r = detect_board(full, exclude=[(wx - mons[idx]['left'], wy - mons[idx]['top'], ww, wh)])
+                if r:
+                    found = (idx, full, r)
+                    break
+            if not found:
+                self.say("Kein Schachbrett gefunden – ist das Brett vollständig sichtbar (nicht verdeckt)?")
+                return "no_board"
+            idx, full, (x, y, s, info) = found
+            if self.board_rect != [x, y, s, s] or idx != cur:
+                self._last_obs = self._last_thumb = None
+            self.board_rect = [x, y, s, s]
+            self.settings = {**self.settings, "monitor": idx}
+            self.ui(lambda i=idx: (self.monitor_idx.set(i), self._save()))
+            img = cv2.resize(full[y: y + s, x: x + s], (BOARD_PX, BOARD_PX), interpolation=cv2.INTER_AREA)
+            ok_start, _ = looks_like_start(img)
+            if ok_start and (not self.vision.ready or self._templates_mismatch(img)):
+                return self._auto_learn(img)
+            if self.vision.ready:
+                self.say(f"Brett gefunden (Monitor {idx}, {s} px).")
+                return "ok"
+            self.say("Brett gefunden – warte auf die Grundstellung (neue Partie), dann lerne ich die Figuren automatisch.")
+            return "not_start"
+        except Exception as e:
+            traceback.print_exc()
+            self.say(f"Fehler bei der Auto-Einrichtung: {e}")
+            return "error"
+        finally:
+            self._auto_busy = False
+
+    def _templates_mismatch(self, img):
+        """Passen die gelernten Muster noch zu dem, was auf dem Bildschirm in Grundstellung zu sehen ist?"""
+        try:
+            with self.state_lock:
+                obs = self.vision.observe(img)
+            start = chess.Board()
+            best = 0
+            for fl in (False, True):
+                hits = 0
+                for r in range(8):
+                    for c in range(8):
+                        p = start.piece_at(img_to_sq(r, c, fl))
+                        i = r * 8 + c
+                        if p is None:
+                            hits += int(obs.occ[i] < 0.5)
+                        else:
+                            hits += int(obs.occ[i] >= 0.5 and SYMS[int(np.argmax(obs.scores[i]))] == p.symbol())
+                best = max(best, hits)
+            return best < 60
+        except Exception:
+            return True
+
+    def _auto_learn(self, img):
+        backup = self.vision.to_arrays() if self.vision.ready else None
+        try:
+            with self.state_lock:
+                flipped, info = self.vision.learn(img)
+        except Exception as e:
+            self._restore_templates(backup)
+            self.say(f"Lernen nicht möglich: {e}")
+            return "learn_failed"
+        if info["pieces_ok"] < 32 or info["empty_ok"] < 32:
+            self._restore_templates(backup)
+            self.say(f"Automatisches Lernen verworfen (Selbsttest {info['pieces_ok']}/32, {info['empty_ok']}/32) – "
+                     "Pfeile/Markierungen auf dem Brett?")
+            return "learn_failed"
+        self.ui(lambda: self._after_learn(flipped, info, "Automatisch", quiet=True))
+        return "learned"
+
+    def _restore_templates(self, backup):
+        with self.state_lock:
+            if backup is not None:
+                self.vision.from_arrays(backup)
+            else:
+                self.vision.ready = False
+
+    def _auto_tick(self):
+        """Automatik im Scan-Takt. True = diese Runde wurde von der Einrichtung belegt."""
+        if self._auto_busy:
+            return True
+        now = time.time()
+        if not self.board_rect:
+            if now - self._auto_last >= 1.0:
+                self._auto_last = now
+                self.say("Suche Schachbrett …")
+                self.auto_setup()
+            return True
+        if not self.vision.ready:
+            if now - self._auto_last >= 0.4:
+                self._auto_last = now
+                try:
+                    img = self._grab_board()
+                except RuntimeError:
+                    self.board_rect = None
+                    return True
+                if looks_like_start(img)[0]:
+                    self._auto_learn(img)
+                else:
+                    self.say("Brett gefunden – warte auf die Grundstellung (neue Partie starten) …")
+            return True
+        if self._lost_count >= 6 and now - self._auto_last >= 2.5:
+            self._auto_last = now
+            self._lost_count = 0
+            self.auto_setup()                       # Brett verschoben/andere Figuren? neu suchen, ggf. neu lernen
+        return False
+
+    def auto_setup_click(self):
+        self.status.set("Suche Schachbrett auf allen Monitoren …")
+        threading.Thread(target=self.auto_setup, daemon=True).start()
+
     def reset_round(self):
         with self.state_lock:
             self.session.reset()
+        self._last_obs = self._last_thumb = None
+        self._abort_analysis()
         self.need_analysis = True
         self.analyzed_key = None
         self._clear_best()
@@ -1615,7 +2269,7 @@ class Analyzer:
     def start(self):
         if self.running:
             return
-        if not self.vision.ready:
+        if not self.vision.ready and not self.auto_mode.get():
             messagebox.showinfo("Muster fehlen", "Bitte zuerst ② 'Muster lernen' (Brett in Grundstellung) ausführen.")
             return
         self.running = True
@@ -1630,17 +2284,16 @@ class Analyzer:
 
     def scan_once(self):
         self.need_analysis = True
-        self.analyzed_key = None
         threading.Thread(target=self._scan_guarded, daemon=True).start()
 
     def _loop(self):
         while self.running:
-            t0 = time.time()
+            t0 = time.perf_counter()
             self._scan_guarded()
-            wait = max(0.3, float(self.settings.get("interval", 1.0)) - (time.time() - t0))
-            end = time.time() + wait
-            while self.running and time.time() < end:
-                time.sleep(0.05)
+            period = SPEEDS.get(self.settings.get("speed", "Schnell"), 0.04)
+            end = t0 + period
+            while self.running and time.perf_counter() < end:
+                time.sleep(0.01)
 
     def _scan_guarded(self):
         if not self.scan_busy.acquire(blocking=False):
@@ -1653,32 +2306,49 @@ class Analyzer:
             msg = str(e) or e.__class__.__name__
             if not isinstance(e, RuntimeError):
                 traceback.print_exc()
+            if self.settings.get("auto") and ("Bereich" in msg or "außerhalb" in msg):
+                self.board_rect = None               # Brett wird automatisch neu gesucht
+                self._last_obs = self._last_thumb = None
             self.say(f"Fehler: {msg}" if self.consecutive_errors > 2 or "Stockfish" in msg or "Bereich" in msg
                      else f"Übersprungen ({self.consecutive_errors}): {msg}")
         finally:
             self.scan_busy.release()
 
     # ------------------------------------------------------------------ Ein Scan
-    def _observe_and_step(self):
-        img = self.capture()
+    def _frame_step(self):
+        img = self._grab_board()
+        thumb = cv2.resize(cv2.cvtColor(img, cv2.COLOR_BGR2GRAY), (96, 96), interpolation=cv2.INTER_AREA).astype(np.int16)
         with self.state_lock:
-            obs = self.vision.observe(img)
-            res = self.session.step(obs, self.settings.get("orientation", "auto"))
-        return res
+            if (self._last_obs is not None and self._last_thumb is not None
+                    and int(np.abs(thumb - self._last_thumb).max()) <= 5):
+                obs = self._last_obs                 # Bild unverändert -> keine neue Erkennung nötig
+            else:
+                obs = self.vision.observe(img)
+                self._last_obs, self._last_thumb = obs, thumb
+            return self.session.step(obs, self.settings.get("orientation", "auto"))
 
     def _scan_step(self):
+        if self.settings.get("auto") and self._auto_tick():
+            return
         if not self.vision.ready:
-            raise RuntimeError("Noch keine Muster gelernt.")
-        res = self._observe_and_step()
+            raise RuntimeError("Noch keine Muster gelernt (Auto-Einrichtung oder ② Muster lernen).")
+        if not self.board_rect:
+            raise RuntimeError("Brettbereich fehlt.")
+        res = self._frame_step()
         tries = 0
-        while res["kind"] in ("pending", "syncing") and tries < 3:      # schnelle Bestätigung
-            time.sleep(0.3)
-            res = self._observe_and_step()
+        while res["kind"] in ("pending", "syncing") and tries < 14:      # schnelle Bestätigung
+            time.sleep(0.03)
+            res = self._frame_step()
             tries += 1
         kind = res["kind"]
         tracker = self.session.tracker
+        if kind in ("unsynced", "unclear", "syncing"):
+            self._lost_count += 1
+        elif kind in ("same", "moved", "newgame", "resynced"):
+            self._lost_count = 0
 
         if kind in ("moved", "newgame", "resynced"):
+            self._abort_analysis()
             self.need_analysis = True
             self._clear_best()
             if kind == "moved" and res.get("sans"):
@@ -1715,14 +2385,22 @@ class Analyzer:
                 self.need_analysis = False
                 self._clear_best()
                 self._show_tracker_board()
-                self.ui(lambda: (self.best_san.set("—"), self.best_move_label.set("Gegner ist am Zug"), self.best_text.set(""), self.eval_val.set(self.eval_val.get())))
-                if kind not in ("moved",):
+                self.ui(lambda: (self.best_san.set("—"), self.best_move_label.set("Gegner ist am Zug"),
+                                 self.best_text.set("")))
+                if kind != "moved":
                     self.say("Warte auf Gegnerzug …")
             return
         key = (board.fen(), self.settings.get("elo"), my_color)
-        if self.need_analysis or key != self.analyzed_key:
-            self.say("Berechne Zug …")
-            self._analyze(board.copy(), tracker.flipped, my_color, key)
+        if not (self.need_analysis or key != self.analyzed_key) or key == self._an_key_running:
+            return
+        cached = self._an_cache.get(key)
+        if cached is not None:
+            self._publish(cached, board.copy(), tracker.flipped, my_color, key)
+            return
+        if time.time() < self._an_block_until:
+            return
+        self.say("Berechne Zug …")
+        self._request_analysis(board.copy(), tracker.flipped, my_color, key)
 
     @staticmethod
     def _last_mover_is_me(tracker, n_plies):
@@ -1737,14 +2415,16 @@ class Analyzer:
         if tr.synced:
             b, fl = tr.board.copy(), tr.flipped
             bm = self.last_best_move
-            self.ui(lambda: (self._draw_board(b, fl, bm), self.fen.set(b.fen()),
-                             self.detected_side.set("Schwarz unten" if fl else "Weiß unten")))
+            self.ui(lambda: (self._draw_board(b, fl, bm), self.fen.set(b.fen()), self._update_moves(b),
+                             self.detected_side.set("Du spielst Schwarz (oben: Weiß)" if fl else "Du spielst Weiß")))
 
     def _update_turn_label(self, board, my_color):
         t = "Weiß" if board.turn == chess.WHITE else "Schwarz"
         who = "du" if board.turn == my_color else "Gegner"
         txt = f"Am Zug: {t} ({who})"
-        self.ui(lambda s=txt: self.turn_text.set(s))
+        if txt != self._last_turn_txt:
+            self._last_turn_txt = txt
+            self.ui(lambda s=txt: self.turn_text.set(s))
 
     def _show_game_over(self, board):
         res = board.result(claim_draw=False)
@@ -1817,6 +2497,7 @@ class Analyzer:
 
     # ------------------------------------------------------------------ Engine
     def _close_engine(self):
+        self._abort_analysis()
         with self.engine_lock:
             try:
                 if self.engine:
@@ -1825,11 +2506,12 @@ class Analyzer:
                 pass
             self.engine = None
             self._engine_cfg_key = None
+            self._an_cache = {}
 
-    def _ensure_engine(self):
+    def _ensure_engine(self, path=None):
         if self.engine is not None:
             return
-        path = self.settings.get("engine_path", "")
+        path = path or self.settings.get("engine_path", "")
         if not path or not os.path.isfile(path):
             raise RuntimeError("Stockfish fehlt. Bitte stockfish.exe auswählen.")
         kw = {}
@@ -1865,48 +2547,98 @@ class Analyzer:
         except Exception:
             traceback.print_exc()
 
-    def _analyze(self, board, flipped, my_color, key):
-        use_limit, uci_elo, depth, tlim = elo_params(self.settings.get("elo", "1500 (Mittel)"))
-        with self.engine_lock:
-            self._ensure_engine()
-            self._configure_strength(use_limit, uci_elo)
-            kw = {}
-            if depth is not None:
-                kw["depth"] = depth
-            if tlim is not None:
-                kw["time"] = tlim
+    def _abort_analysis(self):
+        self._an_gen += 1
+        self._an_key_running = None
+        a = self._cur_an
+        if a is not None:
             try:
-                with self.engine.analysis(board, chess.engine.Limit(**kw), info=chess.engine.INFO_ALL) as an:
-                    best = an.wait()
-                    info = dict(an.info)
-            except (chess.engine.EngineTerminatedError, chess.engine.EngineError):
-                self.engine = None
-                self._engine_cfg_key = None
-                raise RuntimeError("Stockfish wurde beendet – wird beim nächsten Scan neu gestartet.")
-        pv = list(info.get("pv") or [])
-        move = best.move if best and best.move else (pv[0] if pv else None)
+                a.stop()
+            except Exception:
+                pass
+
+    def _request_analysis(self, board, flipped, my_color, key):
+        self._abort_analysis()
+        gen = self._an_gen
+        self._an_key_running = key
+        self.need_analysis = False
+        threading.Thread(target=self._analysis_worker, args=(gen, board, flipped, my_color, key, dict(self.settings)),
+                         daemon=True).start()
+
+    def _analysis_worker(self, gen, board, flipped, my_color, key, settings):
+        try:
+            with self.engine_lock:
+                if gen != self._an_gen:
+                    return
+                result = self._engine_think(board, my_color, settings, gen)
+            if result is None or gen != self._an_gen:
+                return
+            self._an_cache = {key: result}
+            self._publish(result, board, flipped, my_color, key)
+        except Exception as e:
+            if gen == self._an_gen:
+                self._an_key_running = None
+                self.need_analysis = True
+                self._an_block_until = time.time() + 2.0
+                msg = str(e) or e.__class__.__name__
+                if not isinstance(e, RuntimeError):
+                    traceback.print_exc()
+                self.say(f"Fehler: {msg}")
+
+    def _engine_think(self, board, my_color, settings, gen):
+        use_limit, uci_elo, depth, tlim = elo_params(settings.get("elo", "1500 (Mittel)"))
+        self._ensure_engine(settings.get("engine_path", ""))
+        self._configure_strength(use_limit, uci_elo)
+        kw = {}
+        if depth is not None:
+            kw["depth"] = depth
+        if tlim is not None:
+            kw["time"] = tlim
+        try:
+            with self.engine.analysis(board, chess.engine.Limit(**kw), info=chess.engine.INFO_ALL) as an:
+                self._cur_an = an
+                if gen != self._an_gen:
+                    an.stop()
+                best = an.wait()
+                info = dict(an.info)
+            self._cur_an = None
+            if gen != self._an_gen:
+                return None
+            pv = list(info.get("pv") or [])
+            move = best.move if best and best.move else (pv[0] if pv else None)
+            reply = None
+            if settings.get("reply", True) and move is not None:
+                if len(pv) > 1 and pv[0] == move:
+                    reply = pv[1]
+                else:                                   # gewählter Zug weicht von der Hauptlinie ab -> Antwort extra berechnen
+                    after = board.copy()
+                    after.push(move)
+                    if not after.is_game_over():
+                        info2 = self.engine.analyse(after, chess.engine.Limit(depth=10, time=0.12))
+                        pv2 = info2.get("pv") or []
+                        reply = pv2[0] if pv2 else None
+        except (chess.engine.EngineTerminatedError, chess.engine.EngineError):
+            self.engine = None
+            self._engine_cfg_key = None
+            self._cur_an = None
+            raise RuntimeError("Stockfish wurde beendet – wird beim nächsten Scan neu gestartet.")
+        if gen != self._an_gen:
+            return None
         score = info.get("score")
         if score is not None:
-            s = score.pov(my_color)
-            if s.is_mate():
-                m = s.mate()
+            sc = score.pov(my_color)
+            if sc.is_mate():
+                m = sc.mate()
                 val = f"Matt in {m}" if m and m > 0 else f"Matt gegen dich in {abs(m or 0)}"
                 bar = 1.0 if (m and m > 0) else -1.0
             else:
-                cp = s.score(mate_score=10000) or 0
+                cp = sc.score(mate_score=10000) or 0
                 val = f"{cp / 100.0:+.2f}"
                 bar = max(-1.0, min(1.0, cp / 800.0))
         else:
             val, bar = "?", 0.0
-        # Fortsetzung als SAN
-        tmp = board.copy()
-        sans = []
-        if move is not None and pv and pv[0] == move:
-            line = pv[:10]
-        elif move is not None:
-            line = [move]
-        else:
-            line = []
+        line = pv[:10] if (move is not None and pv and pv[0] == move) else ([move] if move is not None else [])
+        tmp, sans = board.copy(), []
         for mv in line:
             try:
                 sans.append(tmp.san(mv))
@@ -1915,8 +2647,7 @@ class Analyzer:
                 break
         pv_text = " ".join(sans)
         if move is not None and pv and pv[0] != move:
-            alt = board.copy()
-            alt_sans = []
+            alt, alt_sans = board.copy(), []
             for mv in pv[:6]:
                 try:
                     alt_sans.append(alt.san(mv))
@@ -1933,26 +2664,35 @@ class Analyzer:
                    f"{chess.square_name(move.to_square)}")
         else:
             big, cap = "—", "Kein Zug verfügbar"
-        side_white = my_color == chess.WHITE
-        elo_short = self.settings.get("elo", "").split()[0]
-        side_name = "Weiß" if side_white else "Schwarz"
-        fen = board.fen()
-        reply = pv[1] if (move is not None and len(pv) > 1 and pv[0] == move) else None
+        return dict(move=move, reply=reply, val=val, bar=bar, big=big, cap=cap, pv_text=pv_text,
+                    elo=settings.get("elo", "").split()[0], side_white=my_color == chess.WHITE)
+
+    def _publish(self, r, board, flipped, my_color, key):
+        """Ergebnis anzeigen. Zug und Antwort werden gemeinsam (atomar) gesetzt -> kein Flackern."""
         self.analyzed_key = key
         self.need_analysis = False
-        self.last_best_move = move
-        self.last_reply_move = reply
+        self._an_key_running = None
+        if r["move"] is not None and self.board_rect and self.settings.get("overlay"):
+            try:
+                self.overlay.prepare(min(self.board_rect[2], self.board_rect[3]), flipped, r["move"], r["reply"] if self.settings.get("reply", True) else None)
+            except Exception:
+                pass
+        self._best = (r["move"], r["reply"]) if r["move"] is not None else None
+        fen = board.fen()
+        side_name = "Weiß" if r["side_white"] else "Schwarz"
+        mine = board.turn == my_color
 
         def show():
-            self.eval_val.set(val)
-            self.eval_text.set(f"für {side_name} · Elo {elo_short}")
-            self.best_san.set(big)
-            self.best_move_label.set(cap)
-            self.best_text.set(pv_text or "Keine Fortsetzung verfügbar")
+            self.eval_val.set(r["val"])
+            self.eval_text.set(f"für {side_name} · Elo {r['elo']}")
+            self.best_san.set(r["big"])
+            self.best_move_label.set(r["cap"])
+            self.best_text.set(r["pv_text"] or "Keine Fortsetzung verfügbar")
             self.fen.set(fen)
-            self.draw_bar(bar, side_white)
-            self._draw_board(board, flipped, move)
-            self.status.set("Analyse aktuell." if board.turn == my_color else "Analyse für die Gegenseite (Option 'Nur wenn ich am Zug bin' aus).")
+            self.draw_bar(r["bar"], r["side_white"])
+            self._draw_board(board, flipped, r["move"])
+            self._update_moves(board)
+            self.status.set("Analyse aktuell." if mine else "Analyse für die Gegenseite (Option 'Nur wenn ich am Zug bin' aus).")
             self._refresh_overlay()
 
         self.ui(show)
@@ -1996,6 +2736,7 @@ class Analyzer:
 
     def close(self):
         self.running = False
+        self._abort_analysis()
         self.overlay.destroy()
         try:
             if self.engine:
@@ -2003,27 +2744,3 @@ class Analyzer:
         except Exception:
             pass
         self.root.destroy()
-
-
-def _enable_dpi_awareness():
-    if sys.platform != "win32":
-        return
-    try:
-        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("ChessAIAnalyzer.App")   # eigenes Taskleisten-Icon
-    except Exception:
-        pass
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            ctypes.windll.user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-if __name__ == "__main__":
-    _enable_dpi_awareness()
-    root = tk.Tk()
-    app = Analyzer(root)
-    root.protocol("WM_DELETE_WINDOW", app.close)
-    root.mainloop()
