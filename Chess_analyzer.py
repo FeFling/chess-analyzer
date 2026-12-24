@@ -20,9 +20,11 @@ from tkinter import ttk, messagebox, filedialog
 from PIL import Image, ImageTk, ImageDraw
 
 APP_DIR = os.path.dirname(sys.executable) if getattr(sys, "frozen", False) else os.path.dirname(os.path.abspath(__file__))
+RESOURCE_DIR = getattr(sys, "_MEIPASS", APP_DIR)
 CONFIG = os.path.join(APP_DIR, "config.json")
 TEMPLATES = os.path.join(APP_DIR, "templates.npz")
 DEBUG_DIR = os.path.join(APP_DIR, "debug")
+PIECE_DIR = os.path.join(RESOURCE_DIR, "piece_assets")
 
 # ====================================================================== Bilderkennung
 BOARD_PX = 640          # Brett wird immer auf 640x640 normalisiert
@@ -36,6 +38,69 @@ UNICODE_PIECES = {
     "K": "♔", "Q": "♕", "R": "♖", "B": "♗", "N": "♘", "P": "♙",
     "k": "♚", "q": "♛", "r": "♜", "b": "♝", "n": "♞", "p": "♟",
 }
+
+
+def _piece_art(symbol, size):
+    """Render a crisp, outlined Staunton-style piece without font glyphs."""
+    scale = 4
+    s = max(32, int(size)) * scale
+    image = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(image)
+    white = symbol.isupper()
+    ink = (20, 22, 24, 255)
+    fill = (250, 247, 237, 255) if white else (54, 55, 57, 255)
+    shade = (190, 190, 181, 255) if white else (35, 36, 38, 255)
+
+    def poly(points, color=fill, width=3):
+        pts = [(int(x * s / 100), int(y * s / 100)) for x, y in points]
+        d.polygon(pts, fill=color)
+        d.line(pts + [pts[0]], fill=ink, width=max(2, int(width * s / 100)), joint="curve")
+
+    def ell(box, color=fill, width=3):
+        b = [int(v * s / 100) for v in box]
+        d.ellipse(b, fill=color, outline=ink, width=max(2, int(width * s / 100)))
+
+    def line(points, color=ink, width=3):
+        pts = [(int(x * s / 100), int(y * s / 100)) for x, y in points]
+        d.line(pts, fill=color, width=max(2, int(width * s / 100)), joint="curve")
+
+    # Shared stepped foot, with a small lower-edge shadow matching the reference.
+    d.rounded_rectangle((int(.19*s), int(.78*s), int(.81*s), int(.88*s)), radius=int(.035*s), fill=shade, outline=ink, width=max(2, int(.035*s)))
+    d.rounded_rectangle((int(.16*s), int(.84*s), int(.84*s), int(.92*s)), radius=int(.035*s), fill=fill, outline=ink, width=max(2, int(.035*s)))
+    line([(20, 86), (80, 86)], width=2)
+
+    kind = symbol.upper()
+    if kind == "P":
+        poly([(40, 75), (45, 62), (45, 51), (55, 51), (55, 62), (61, 75)])
+        ell((34, 24, 66, 56))
+        line([(41, 53), (59, 53)], width=3)
+    elif kind == "R":
+        poly([(29, 75), (32, 38), (68, 38), (71, 75)])
+        poly([(24, 16), (37, 16), (37, 25), (45, 25), (45, 16), (55, 16), (55, 25), (63, 25), (63, 16), (76, 16), (74, 39), (26, 39)])
+        line([(32, 68), (68, 68)], width=2)
+    elif kind == "N":
+        poly([(27, 75), (31, 62), (36, 53), (30, 43), (36, 31), (49, 21), (57, 12), (61, 26), (73, 35), (68, 44), (76, 58), (68, 75)])
+        ell((42, 28, 47, 33), color=ink, width=1)
+        line([(36, 53), (51, 54), (59, 65)], width=2)
+    elif kind == "B":
+        poly([(27, 75), (33, 62), (43, 55), (38, 44), (36, 34), (43, 23), (50, 17), (58, 24), (63, 37), (60, 51), (70, 62), (74, 75)])
+        ell((42, 10, 58, 27), width=3)
+        poly([(50, 31), (56, 35), (50, 52)], color=shade, width=2)
+    elif kind == "Q":
+        poly([(25, 75), (31, 45), (38, 57), (48, 38), (50, 57), (62, 38), (64, 56), (72, 45), (76, 75)])
+        for x, y, r in ((26, 36, 7), (40, 20, 6), (50, 30, 7), (60, 20, 6), (74, 36, 7)):
+            ell((x-r, y-r, x+r, y+r), width=3)
+    elif kind == "K":
+        poly([(24, 75), (28, 49), (39, 40), (36, 31), (45, 26), (50, 35), (55, 26), (64, 31), (61, 40), (72, 49), (76, 75)])
+        line([(50, 5), (50, 26)], width=5)
+        line([(40, 15), (60, 15)], width=5)
+        ell((43, 46, 48, 51), color=ink, width=1)
+        ell((52, 46, 57, 51), color=ink, width=1)
+
+    # Gentle lower fill highlight, kept inside the silhouette.
+    line([(30, 80), (70, 80)], color=(255, 255, 255, 120) if white else (110, 112, 114, 120), width=2)
+    return image.resize((max(16, int(size)), max(16, int(size))), Image.Resampling.LANCZOS)
+
 
 
 def img_to_sq(r, c, flipped):
@@ -881,10 +946,11 @@ def elo_params(txt):
 
 
 # ====================================================================== Design / Widgets
-BG, PANEL, PANEL2, BORDER = "#0d1117", "#161b22", "#1f2630", "#2b3440"
-FG, MUTED = "#e6edf3", "#8b949e"
-ACCENT, ACCENT_H = "#2fb457", "#3ccb68"
-DANGER, WARN, BLUE = "#f85149", "#d29922", "#58a6ff"
+# A restrained slate-and-paper palette keeps the board as the visual focus.
+BG, PANEL, PANEL2, BORDER = "#0f1720", "#18232d", "#1d2b36", "#30424f"
+FG, MUTED = "#eef3f7", "#a3b3c0"
+ACCENT, ACCENT_H = "#4f9fd5", "#72b8e5"
+DANGER, WARN, BLUE = "#dd716b", "#d8ad5d", "#7bbce5"
 FONT, MONO = "Segoe UI", "Consolas"
 
 
@@ -1394,6 +1460,13 @@ class Analyzer:
         self.running = False
         self.engine = None
         self.board_rect = None
+        self._piece_cache = {}
+        self._piece_photo_cache = {}
+        for piece_symbol in SYMS:
+            side = "w" if piece_symbol.isupper() else "b"
+            asset = os.path.join(PIECE_DIR, f"{side}_{piece_symbol.lower()}.png")
+            if os.path.isfile(asset):
+                self._piece_cache[piece_symbol] = Image.open(asset).convert("RGBA")
         self.vision = BoardVision()
         self.session = Session(self.vision)
         self.ui_q = queue.Queue()
@@ -1508,17 +1581,17 @@ class Analyzer:
     def _ui(self):
         self._apply_theme()
         outer = tk.Frame(self.root, bg=BG)
-        outer.pack(fill="both", expand=True, padx=18, pady=14)
+        outer.pack(fill="both", expand=True, padx=24, pady=20)
 
         # ---- Kopfzeile
         top = tk.Frame(outer, bg=BG)
-        top.pack(fill="x")
+        top.pack(fill="x", pady=(0, 2))
         self._logo = ImageTk.PhotoImage(make_app_icon(44))
         tk.Label(top, image=self._logo, bg=BG).pack(side="left")
         tt = tk.Frame(top, bg=BG)
         tt.pack(side="left", padx=12)
-        tk.Label(tt, text="Chess AI Analyzer", bg=BG, fg=FG, font=(FONT, 17, "bold")).pack(anchor="w")
-        tk.Label(tt, text="Live-Analyse · Partieverfolgung · Stockfish", bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
+        tk.Label(tt, text="Chess AI Analyzer", bg=BG, fg=FG, font=(FONT, 19, "bold")).pack(anchor="w")
+        tk.Label(tt, text="Live board · move tracking · Stockfish", bg=BG, fg=MUTED, font=(FONT, 9)).pack(anchor="w")
         self.run_btn = FlatButton(top, "▶  Start", self._toggle_run, kind="primary", height=40, minwidth=130, size=11)
         self.run_btn.pack(side="right")
 
@@ -1538,17 +1611,17 @@ class Analyzer:
         body.pack(fill="both", expand=True, pady=(14, 0))
 
         # ---- Links: Brett + Zugliste
-        left_card, left = self._card(body)
+        left_card, left = self._card(body, pad=14)
         left_card.pack(side="left", anchor="n")
         row = tk.Frame(left, bg=PANEL)
         row.pack()
         self.board_size = 448
-        self.bar = tk.Canvas(row, width=26, height=self.board_size, bg=PANEL, highlightthickness=0, bd=0)
-        self.bar.pack(side="left", padx=(0, 10))
+        self.bar = tk.Canvas(row, width=22, height=self.board_size, bg=PANEL, highlightthickness=0, bd=0)
+        self.bar.pack(side="left", padx=(0, 8))
         self.bar.bind("<Configure>", lambda e: self.draw_bar(self._bar_adv, self._bar_white))
         self._bar_adv, self._bar_white = 0.0, True
-        self.board_canvas = tk.Canvas(row, width=self.board_size, height=self.board_size, bg=PANEL2,
-                                      highlightthickness=0, bd=0)
+        self.board_canvas = tk.Canvas(row, width=self.board_size, height=self.board_size, bg="#dfe7ef",
+                                      highlightthickness=0, bd=0, cursor="arrow")
         self.board_canvas.pack(side="left")
         info = tk.Frame(left, bg=PANEL)
         info.pack(fill="x", pady=(10, 0))
@@ -1562,12 +1635,12 @@ class Analyzer:
 
         # ---- Rechts
         right = tk.Frame(body, bg=BG)
-        right.pack(side="left", fill="both", expand=True, padx=(14, 0))
+        right.pack(side="left", fill="both", expand=True, padx=(18, 0))
 
-        c1, f1 = self._card(right, "BESTER ZUG")
+        c1, f1 = self._card(right, "BESTER ZUG", pad=18)
         c1.pack(fill="x")
         tk.Label(f1, textvariable=self.best_move_label, bg=PANEL, fg=MUTED, font=(FONT, 10)).pack(anchor="w")
-        tk.Label(f1, textvariable=self.best_san, bg=PANEL, fg=ACCENT_H, font=(FONT, 34, "bold")).pack(anchor="w", pady=(0, 2))
+        tk.Label(f1, textvariable=self.best_san, bg=PANEL, fg=ACCENT_H, font=(FONT, 38, "bold")).pack(anchor="w", pady=(1, 4))
         ev = tk.Frame(f1, bg=PANEL)
         ev.pack(fill="x")
         tk.Label(ev, textvariable=self.eval_val, bg=PANEL, fg=FG, font=(FONT, 20, "bold")).pack(side="left")
@@ -1580,7 +1653,7 @@ class Analyzer:
                        bd=0, highlightthickness=1, highlightbackground=BORDER, highlightcolor=BORDER, font=(MONO, 9))
         fen.pack(fill="x", ipady=4)
 
-        c2, f2 = self._card(right, "EINRICHTUNG")
+        c2, f2 = self._card(right, "EINRICHTUNG", pad=18)
         c2.pack(fill="x", pady=(12, 0))
         FlatButton(f2, "⚡  Auto-Einrichtung  (Brett suchen & Figuren lernen)", self.auto_setup_click,
                    kind="primary", height=40, size=10).pack(fill="x")
@@ -1596,7 +1669,7 @@ class Analyzer:
         FlatButton(man, "Muster lernen", self.learn_current_board, kind="ghost", height=30, padx=12, size=9).pack(side="left", padx=6)
         FlatButton(man, "Stockfish …", self.choose_engine, kind="ghost", height=30, padx=12, size=9).pack(side="left")
 
-        c3, f3 = self._card(right, "EINSTELLUNGEN")
+        c3, f3 = self._card(right, "EINSTELLUNGEN", pad=18)
         c3.pack(fill="x", pady=(12, 0))
         g = tk.Frame(f3, bg=PANEL)
         g.pack(fill="x")
@@ -2441,45 +2514,59 @@ class Analyzer:
     def _draw_board(self, board, flipped, best_move):
         c = self.board_canvas
         c.delete("all")
-        sq = self.board_size // 8
-        light, dark = "#f0d9b5", "#b58863"
-        hl_from, hl_to = "#cdd26a", "#aaa23a"
+        size = min(c.winfo_width(), c.winfo_height(), self.board_size)
+        sq = size / 8.0
+        # Match the cool blue tournament-board reference while preserving clear coordinates.
+        light, dark = "#e3ebf4", "#60809f"
+        hl_from, hl_to = "#a7c4dc", "#81a9ca"
         from_rc = to_rc = None
         if best_move is not None:
             from_rc = sq_to_img(best_move.from_square, flipped)
             to_rc = sq_to_img(best_move.to_square, flipped)
-        small = (FONT, max(7, int(sq * 0.16)), "bold")
+        label_font = (FONT, max(8, int(sq * 0.15)), "bold")
         for r in range(8):
             for col in range(8):
                 x0, y0 = col * sq, r * sq
+                # Match the reference: the upper-left a8 square is light blue.
                 is_light = (r + col) % 2 == 0
                 color = light if is_light else dark
                 if (r, col) == from_rc:
                     color = hl_from
                 elif (r, col) == to_rc:
                     color = hl_to
-                c.create_rectangle(x0, y0, x0 + sq, y0 + sq, fill=color, outline="")
+                c.create_rectangle(x0, y0, x0 + sq + 0.5, y0 + sq + 0.5, fill=color, outline="")
                 tc = dark if is_light else light
                 if col == 0:
-                    c.create_text(x0 + 3, y0 + 2, anchor="nw", text=str(chess.square_rank(img_to_sq(r, 0, flipped)) + 1), fill=tc, font=small)
+                    c.create_text(x0 + 5, y0 + 4, anchor="nw",
+                                  text=str(chess.square_rank(img_to_sq(r, 0, flipped)) + 1),
+                                  fill=tc, font=label_font)
                 if r == 7:
-                    c.create_text(x0 + sq - 3, y0 + sq - 2, anchor="se", text="abcdefgh"[chess.square_file(img_to_sq(7, col, flipped))], fill=tc, font=small)
+                    c.create_text(x0 + sq - 5, y0 + sq - 4, anchor="se",
+                                  text="abcdefgh"[chess.square_file(img_to_sq(7, col, flipped))],
+                                  fill=tc, font=label_font)
                 if board is None:
                     continue
                 piece = board.piece_at(img_to_sq(r, col, flipped))
                 if piece:
                     sym = piece.symbol()
-                    glyph = UNICODE_PIECES.get(sym, sym)
-                    fg = "#ffffff" if sym.isupper() else "#111111"
-                    oc = "#111111" if sym.isupper() else "#eeeeee"
-                    font = ("Segoe UI Symbol", int(sq * 0.7))
-                    c.create_text(x0 + sq / 2 + 1, y0 + sq / 2 + 1, text=glyph, font=font, fill=oc)
-                    c.create_text(x0 + sq / 2, y0 + sq / 2, text=glyph, font=font, fill=fg)
+                    piece_size = int(sq * 0.94)
+                    key = (sym, piece_size)
+                    if key not in self._piece_photo_cache:
+                        sprite = self._piece_cache.get(sym)
+                        if sprite is not None:
+                            resized = sprite.resize((piece_size, piece_size), Image.Resampling.LANCZOS)
+                            self._piece_photo_cache[key] = ImageTk.PhotoImage(resized, master=self.root)
+                    photo = self._piece_photo_cache.get(key)
+                    if photo is not None:
+                        c.create_image(x0 + sq / 2, y0 + sq / 2, image=photo, anchor="center")
+                    else:
+                        c.create_text(x0 + sq / 2, y0 + sq / 2, text=sym.upper(),
+                                      font=(FONT, int(sq * 0.55), "bold"), fill=FG)
         if from_rc and to_rc:
             fx, fy = from_rc[1] * sq + sq / 2, from_rc[0] * sq + sq / 2
             tx, ty = to_rc[1] * sq + sq / 2, to_rc[0] * sq + sq / 2
-            c.create_line(fx, fy, tx, ty, arrow=tk.LAST, arrowshape=(sq * 0.3, sq * 0.36, sq * 0.16),
-                          width=sq * 0.15, fill="#1f9d55", capstyle=tk.ROUND)
+            c.create_line(fx, fy, tx, ty, arrow=tk.LAST, arrowshape=(sq * 0.27, sq * 0.32, sq * 0.13),
+                          width=sq * 0.095, fill="#397eaa", capstyle=tk.ROUND)
 
     def draw_bar(self, adv, side_is_white=True):
         self._bar_adv, self._bar_white = adv, side_is_white
@@ -2489,11 +2576,11 @@ class Analyzer:
         h = max(1, c.winfo_height())
         frac = 0.5 + max(-1.0, min(1.0, adv)) / 2        # Anteil "ich" (unten)
         split = int(h * (1 - frac))
-        c.create_rectangle(0, 0, w, h, fill="#2b3440", outline="")
+        c.create_rectangle(0, 0, w, h, fill="#283744", outline="")
         c.create_rectangle(0, split, w, h, fill=ACCENT, outline="")
-        c.create_line(0, h // 2, w, h // 2, fill=BG)
-        c.create_text(w / 2, h - 10, text="DU", fill="#ffffff", font=(FONT, 8, "bold"))
-        c.create_text(w / 2, 10, text="GEG", fill="#c9d1d9", font=(FONT, 8, "bold"))
+        c.create_line(0, h // 2, w, h // 2, fill=BG, width=2)
+        c.create_text(w / 2, h - 10, text="YOU", fill="#ffffff", font=(FONT, 7, "bold"))
+        c.create_text(w / 2, 10, text="OPP", fill="#dce5ec", font=(FONT, 7, "bold"))
 
     # ------------------------------------------------------------------ Engine
     def _close_engine(self):
@@ -2744,3 +2831,13 @@ class Analyzer:
         except Exception:
             pass
         self.root.destroy()
+
+def main():
+    root = tk.Tk()
+    app = Analyzer(root)
+    root.protocol("WM_DELETE_WINDOW", app.close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()
